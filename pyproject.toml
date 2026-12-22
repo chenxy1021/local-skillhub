@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-skillhub"
+version = "0.1.0"
+description = "Local skill hub: SSOT registry, hybrid MCP router, telemetry, and multi-agent sync."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+skillhub = "skillhub.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["skillhub*"]

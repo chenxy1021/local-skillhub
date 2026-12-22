@@ -1,49 +1,62 @@
 # local-skillhub
 
-本地技能中枢：统一管理、发现、路由和更新跨 agent 的技能（Claude Code / Codex / Pi / Gemini / OpenCode / Orca 等）。
+本地技能中枢：以 `~/.agents/skills` 为唯一事实源（SSOT），统一管理、检索、按需路由、统计并同步跨 Agent（Claude Code / Codex / Pi / Gemini / OpenCode 等）的技能。
 
-> 状态：设计阶段。先把真实痛点和现状记录下来，再定架构。
+> 详细架构见 [`DESIGN.md`](./DESIGN.md)。
 
-## 背景
+## 核心能力
 
-本机装了大量 agent（Claude、Codex、Pi、Gemini、OpenCode、Orca 等），每个 agent 都有自己的技能目录、加载方式和全局指令文件。技能数量越装越多，但真正被用起来、能保持更新的很少。
+- **单一事实源**：默认扫描 `~/.agents/skills`，并在 `skillhub.json` 中支持注册项目级/外部技能路径。
+- **混合检索 + stdio MCP 路由**：零第三方依赖（纯 Python 3.10+ 标准库），SQLite FTS5 + 中文双字切分 + 精确/覆盖度混合打分；暴露 `search_skills` / `load_skill` / `list_skills` / `skill_stats`。
+- **无感调用观测**：所有 MCP 检索与加载自动写入 `~/.agents/skills/.skillhub/skillhub.db`，通过 `skillhub stats` 定位高频技能、召回未加载技能与长期闲置死技能。
+- **统一生命周期**：`install` / `remove` / `check` / `update` / `rollback`，基于 `skillhub.json` 追踪 Git 来源与 commit。
+- **零手工维护全局指令**：`skillhub sync` 用 `<!-- skillhub:begin --> ... <!-- skillhub:end -->` 标记块同步 6 个 Agent 全局指令文件，支持 `--dry-run` 预览。
 
-## 核心痛点
+## 快速开始
 
-1. **Agent 太多，各管各的**
-   每个 agent 有独立的技能目录和规则：技能装在哪、怎么被加载、怎么写进全局指令，各不相同，同一套东西要维护多份。
+```bash
+# 1. 初始化清单并建立索引（默认事实源：~/.agents/skills）
+python3 -m skillhub init
 
-2. **技能太多、太分散**
-   同一台机器上技能散落在多个目录，数量大且有重叠：
-   - `~/.agents/skills`：60
-   - `~/.claude/skills`：89
-   - `~/.codex/skills`：18
-   - `~/.pi/agent/skills`：23
-   - `~/.gemini/config/skills`：52
-   - `~/.config/opencode/skills`：0
+# 2. 扫描与检索测试
+python3 -m skillhub scan
+python3 -m skillhub search "TapTap 发版"
+python3 -m skillhub search "剪视频 字幕"
 
-   没有单一事实源，不知道哪份是最新的、哪些是重复的。
+# 3. 预览多 Agent 全局指令同步（不改文件）
+python3 -m skillhub sync --dry-run
 
-3. **Agent 不知道该调用什么技能**
-   全局指令里只有一张有限的「常见任务速查表」。速查表里没写到的技能，对 agent 来说几乎等于不存在；agent 也不会主动去翻完整的技能清单。
+# 4. 确认无误后执行同步
+python3 -m skillhub sync
 
-4. **Agent 找不到技能**
-   没有统一的检索 / 发现入口。agent 只能靠记忆或猜测技能名，面对 160+ 个技能很难命中真正合适的那个。
+# 5. 查看调用统计与闲置技能
+python3 -m skillhub stats
+```
 
-5. **装了技能却用不上**
-   没有使用记录（哪个 agent、什么任务、调用结果），无法判断哪些技能长期没被用过、哪些是装了但根本不适用的「死技能」。
+## 接入各 Agent 的 MCP 配置
 
-6. **技能不能及时更新**
-   技能来源分散（各 agent 目录、插件、自维护技能），没有统一的版本、来源和更新机制；上游更新了，本地不知道，也不会自动同步。
+在 Claude Code / Codex / OpenCode / Gemini 等客户端的 MCP 配置中添加：
 
-7. **维护成本高，容易不一致**
-   每装/卸一个技能都要手工改 `SKILLS.md`、改技能总数、同步六个全局指令文件；目前只有一个 `.sync-quickref.py` 同步速查表，其余仍需人工维护，规则复杂且易漏。
+```json
+{
+  "mcpServers": {
+    "skillhub": {
+      "command": "python3",
+      "args": ["-m", "skillhub", "mcp"],
+      "cwd": "/Users/chenxingyu/Desktop/mine/local-skillhub",
+      "env": {
+        "PYTHONPATH": "/Users/chenxingyu/Desktop/mine/local-skillhub",
+        "SKILLHUB_ROOT": "/Users/chenxingyu/.agents/skills"
+      }
+    }
+  }
+}
+```
 
-## 设计阶段待定问题
+> 注：Gemini CLI 出于安全策略会拦截 `PYTHONPATH`，务必保留 `cwd` 指向本仓库路径，确保从任意工作目录都能正常启动 `python3 -m skillhub mcp`。
 
-- 定位：是「技能仓库管理工具」，还是「agent 的技能路由器」？
-- 单一事实源：统一收进 `~/.agents/skills` 并用软链接给其它 agent，还是保留原目录只做统一索引？
-- 发现与路由：关键词/语义检索、按需注入、还是 agent 主动查询？
-- 生命周期：安装、更新、卸载、版本锁定、回滚、依赖检查怎么做？
-- 使用反馈：如何记录调用与效果，用来判断技能价值与路由质量？
-- 形态与边界：CLI / Web、是否跨机器同步、哪些事不做。
+## 运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
