@@ -62,6 +62,7 @@ DEFAULT_ROUTING_PROTOCOL = """## Skill Routing & Management (local-skillhub)
   - 项目级/外部技能：登记到 `~/.agents/skills/skillhub.json` 的 `external_skills`，然后运行 `python3 -m skillhub scan`
   - 英文描述技能：顺手在 `SKILL.md` frontmatter 或 `skillhub.json` 补中文 `tags` 以保证中文检索命中
   - 卸载/查更新/升级：`remove <name>` / `check` / `update`；如需刷新各 Agent 指令计数，再运行 `sync`
+- **新增 / 同步 MCP 服务**：统一用 `python3 -m skillhub mcp-add <name> (--url <url> | --command <cmd>)` 登记到 `skillhub.json`，再运行 `python3 -m skillhub sync-mcp --dry-run` 预览后 `sync-mcp` 分发到各 Agent。
 """
 
 
@@ -95,6 +96,7 @@ def default_manifest(skills_root: Path | None = None) -> dict[str, Any]:
         "agents": [dict(a) for a in DEFAULT_AGENT_TARGETS],
         "skills": {},
         "external_skills": [],
+        "mcp_servers": {},
     }
 
 
@@ -130,6 +132,8 @@ def load_manifest(skills_root: Path) -> dict[str, Any]:
         base["external_skills"] = []
     if not isinstance(base.get("agents"), list):
         base["agents"] = [dict(a) for a in DEFAULT_AGENT_TARGETS]
+    if not isinstance(base.get("mcp_servers"), dict):
+        base["mcp_servers"] = {}
     return base
 
 

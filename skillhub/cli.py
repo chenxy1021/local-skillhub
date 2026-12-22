@@ -19,6 +19,7 @@ from skillhub.db import (
 )
 from skillhub.lifecycle import check_updates, install_skill, remove_skill, rollback_skill, update_skills
 from skillhub.mcp_server import run_stdio_server
+from skillhub.mcp_sync import add_mcp_server, remove_mcp_server, sync_mcp_all
 from skillhub.parser import scan_all_skills
 from skillhub.search import search_skills
 from skillhub.sync import sync_all
@@ -243,6 +244,77 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return run_stdio_server(skills_root=root)
 
 
+def _cmd_mcp_list(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    manifest = load_manifest(root)
+    servers = manifest.get("mcp_servers", {})
+    if args.json:
+        print(json.dumps(servers, ensure_ascii=False, indent=2))
+        return 0
+    if not servers:
+        print("尚未登记托管的 MCP 服务（使用 `skillhub mcp-add` 添加）。")
+        return 0
+    for name, cfg in sorted(servers.items()):
+        target = cfg.get("url") or f"{cfg.get('command', '')} {' '.join(cfg.get('args', []))}".strip()
+        agents = ",".join(cfg.get("agents") or ["all"])
+        state = "enabled" if cfg.get("enabled", True) else "disabled"
+        print(f"{name:<22} {cfg.get('transport', 'stdio'):<6} {state:<8} [{agents}] {target}")
+    return 0
+
+
+def _cmd_mcp_add(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    env_map: dict[str, str] = {}
+    for item in args.env or []:
+        if "=" not in item:
+            raise ValueError(f"--env 参数格式应为 KEY=VALUE，收到: {item!r}")
+        k, v = item.split("=", 1)
+        env_map[k] = v
+    agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else ["all"]
+    entry = add_mcp_server(
+        skills_root=root,
+        name=args.name,
+        url=args.url,
+        command=args.command,
+        args=args.arg or [],
+        cwd=args.cwd,
+        env=env_map or None,
+        agents=agents,
+        enabled=not args.disabled,
+    )
+    print(f"已登记 MCP 服务 {entry['name']} ({entry['transport']})，运行 `skillhub sync-mcp --dry-run` 预览分发。")
+    return 0
+
+
+def _cmd_mcp_remove(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    removed = remove_mcp_server(root, args.name)
+    print(f"已从清单移除 MCP 服务 {removed['name']}。")
+    return 0
+
+
+def _cmd_sync_mcp(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    report = sync_mcp_all(root, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    mode = "[DRY-RUN] " if args.dry_run else ""
+    print(f"{mode}托管 MCP 数量: {report['servers_count']}，各客户端同步结果：")
+    for item in report["clients"]:
+        extra = ""
+        if item.get("changes"):
+            extra = f" ({', '.join(item['changes'])})"
+        elif item.get("applied"):
+            extra = f" ({', '.join(item['applied'])})"
+        if item.get("skipped_existing_manual"):
+            extra += f" [保留手工项: {', '.join(item['skipped_existing_manual'])}]"
+        if item.get("error"):
+            extra += f" [error: {item['error']}]"
+        print(f"  - {item['client']:<12} {item['action']:<20} {item['path']}{extra}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="skillhub", description="local-skillhub: 跨 Agent 本地技能中枢")
     p.add_argument("--root", help="覆盖事实源目录（默认 ~/.agents/skills）")
@@ -316,6 +388,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("mcp", help="启动 stdio MCP 服务端")
     sp.set_defaults(func=_cmd_mcp)
+
+    sp = sub.add_parser("mcp-list", help="列出 skillhub.json 中托管的 MCP 服务")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_mcp_list)
+
+    sp = sub.add_parser("mcp-add", help="登记远程 HTTP/SSE 或本地 stdio MCP 服务")
+    sp.add_argument("name")
+    sp.add_argument("--url", help="远程 MCP URL")
+    sp.add_argument("--command", help="本地 stdio MCP 启动命令")
+    sp.add_argument("--arg", action="append", help="传递给 --command 的参数（可重复）")
+    sp.add_argument("--cwd", help="本地 stdio MCP 工作目录")
+    sp.add_argument("--env", action="append", help="环境变量 KEY=VALUE（可重复）")
+    sp.add_argument("--agents", default="all", help="生效客户端列表，逗号分隔，默认 all")
+    sp.add_argument("--disabled", action="store_true", help="登记为禁用状态")
+    sp.set_defaults(func=_cmd_mcp_add)
+
+    sp = sub.add_parser("mcp-remove", help="从清单移除 MCP 服务")
+    sp.add_argument("name")
+    sp.set_defaults(func=_cmd_mcp_remove)
+
+    sp = sub.add_parser("sync-mcp", help="将 skillhub.json 中的 MCP 服务同步到各 Agent 客户端")
+    sp.add_argument("--dry-run", action="store_true", help="仅预览变更，不写入文件")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_sync_mcp)
 
     return p
 

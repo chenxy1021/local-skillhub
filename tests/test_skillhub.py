@@ -188,6 +188,60 @@ class SkillHubTestCase(unittest.TestCase):
         by_name = {r["name"]: r["status"] for r in res}
         self.assertEqual(by_name, {"s1": "up_to_date", "s2": "update_available", "s3": "up_to_date"})
 
+    def test_mcp_sync_json_and_toml_with_manual_conflict_guard(self) -> None:
+        import tomllib
+        from skillhub.mcp_sync import add_mcp_server, sync_mcp_all
+
+        claude_json = Path(self._tmp.name) / "claude.json"
+        claude_json.write_text(json.dumps({"mcpServers": {"existing": {"command": "echo"}}}), encoding="utf-8")
+
+        gemini_json = Path(self._tmp.name) / "gemini.json"
+        gemini_json.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+
+        codex_toml = Path(self._tmp.name) / "config.toml"
+        codex_toml.write_text('[mcp_servers.manual_one]\ncommand = "echo"\n', encoding="utf-8")
+
+        manifest = load_manifest(self.root)
+        manifest["mcp_clients"] = [
+            {"name": "claude", "config_file": str(claude_json), "format": "json", "root_key": "mcpServers", "remote_mode": "url", "strip_env_keys": []},
+            {"name": "gemini", "config_file": str(gemini_json), "format": "json", "root_key": "mcpServers", "remote_mode": "httpUrl", "strip_env_keys": ["PYTHONPATH"]},
+            {"name": "codex", "config_file": str(codex_toml), "format": "toml", "root_key": "mcp_servers", "remote_mode": "url", "strip_env_keys": []},
+        ]
+        save_manifest(self.root, manifest)
+
+        add_mcp_server(self.root, "remote-docs", url="file:///tmp/mcp-docs")
+        add_mcp_server(self.root, "manual_one", command="python3", args=["-m", "demo"], env={"PYTHONPATH": "/x", "FOO": "1"})
+
+        dry = sync_mcp_all(self.root, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+
+        res = sync_mcp_all(self.root, dry_run=False)
+        by_client = {c["client"]: c for c in res["clients"]}
+        self.assertEqual(by_client["claude"]["action"], "updated")
+        self.assertEqual(by_client["gemini"]["action"], "updated")
+        self.assertEqual(by_client["codex"]["action"], "updated")
+        self.assertEqual(by_client["codex"]["skipped_existing_manual"], ["manual_one"])
+
+        # Gemini must strip PYTHONPATH and use httpUrl for remote
+        g_data = json.loads(gemini_json.read_text(encoding="utf-8"))
+        self.assertEqual(g_data["mcpServers"]["remote-docs"], {"httpUrl": "file:///tmp/mcp-docs"})
+        self.assertNotIn("PYTHONPATH", g_data["mcpServers"]["manual_one"].get("env", {}))
+        self.assertEqual(g_data["mcpServers"]["manual_one"]["env"]["FOO"], "1")
+
+        # Claude preserves unmanaged existing server
+        c_data = json.loads(claude_json.read_text(encoding="utf-8"))
+        self.assertIn("existing", c_data["mcpServers"])
+
+        # Codex TOML stays valid and preserves manual_one without duplicate table error
+        t_data = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
+        self.assertEqual(t_data["mcp_servers"]["manual_one"]["command"], "echo")
+        self.assertEqual(t_data["mcp_servers"]["remote-docs"]["url"], "file:///tmp/mcp-docs")
+
+        # Idempotent second run
+        res2 = sync_mcp_all(self.root, dry_run=False)
+        for c in res2["clients"]:
+            self.assertEqual(c["action"], "unchanged")
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],
