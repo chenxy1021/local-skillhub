@@ -54,10 +54,10 @@ DEFAULT_AGENT_TARGETS: list[dict[str, Any]] = [
 
 DEFAULT_ROUTING_PROTOCOL = """## Skill Routing & Management (local-skillhub)
 
-- 唯一事实源：`~/.agents/skills`（通过 `skillhub-mcp` 统一检索与按需加载，CLI 位于 `/Users/chenxingyu/Desktop/mine/local-skillhub`）。
+- 唯一事实源：`~/.agents/skills`（通过 `skillhub-mcp` 统一检索与按需加载）。
 - **调用技能**：涉及外部工具、本地 CLI、私有平台接口或专项工作流时，先调用 `search_skills(query, agent)` 检索；命中后再调用 `load_skill(name)` 读取完整 `SKILL.md` 执行。通用编程、分析与写作优先直接完成，不必硬套技能。
 - **新增 / 删除 / 更新技能（禁止散装到各 Agent 私有目录）**：
-  - Git 技能：`PYTHONPATH=/Users/chenxingyu/Desktop/mine/local-skillhub python3 -m skillhub install <git-url> [--subdir <path>] [--name <name>]`
+  - Git 技能：`python3 -m skillhub install <git-url> [--subdir <path>] [--name <name>]`
   - 本地自写技能：放入 `~/.agents/skills/<name>/SKILL.md`，然后运行 `python3 -m skillhub scan`
   - 项目级/外部技能：登记到 `~/.agents/skills/skillhub.json` 的 `external_skills`，然后运行 `python3 -m skillhub scan`
   - 英文描述技能：顺手在 `SKILL.md` frontmatter 或 `skillhub.json` 补中文 `tags` 以保证中文检索命中

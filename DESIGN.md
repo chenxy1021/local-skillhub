@@ -41,7 +41,7 @@
 
 - `pinned`：高频核心技能，可投影软链到各 agent 原生技能目录，同时保留在 MCP 索引中。
 - `routed`（默认）：按需路由技能，不塞进各 agent 原生目录，仅通过 `skillhub-mcp` 检索并按需加载，避免上下文稀释。
-- `external`：项目级或 runtime 内置技能（如 `toutiao-news`、`run-lua-validate`），原位保留不移动，仅在 `skillhub.json` 注册路径，同样可被统一检索与统计。
+- `external`：项目级或 runtime 内置技能（如仓库内置校验脚本或专用工作流），原位保留不移动，仅在 `skillhub.json` 注册路径，同样可被统一检索与统计。
 
 ## 4. 数据表（`.skillhub/skillhub.db`）
 
