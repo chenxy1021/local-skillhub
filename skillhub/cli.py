@@ -12,13 +12,14 @@ from skillhub import __version__
 from skillhub.config import get_manifest_path, load_manifest, resolve_skills_root, save_manifest
 from skillhub.db import (
     compute_stats,
+    count_cached_mcp_tools,
     get_indexed_skill,
     list_indexed_skills,
     open_db,
     rebuild_index,
 )
 from skillhub.lifecycle import check_updates, install_skill, remove_skill, rollback_skill, update_skills
-from skillhub.mcp_server import run_stdio_server
+from skillhub.mcp_server import SkillHubMCPServer, run_stdio_server
 from skillhub.mcp_sync import add_mcp_server, remove_mcp_server, sync_mcp_all
 from skillhub.parser import scan_all_skills
 from skillhub.search import search_skills
@@ -224,11 +225,15 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0
     print(f"统计周期: 近 {stats['window_days']} 天 | 已索引技能: {stats['total_indexed_skills']}")
-    print(f"检索次数: {stats['searches']} | 加载次数: {stats['loads']}")
+    print(f"检索次数: {stats['searches']} | 加载次数: {stats['loads']} | 网关 MCP 调用: {stats.get('mcp_calls', 0)}")
     if stats["top_loaded"]:
         print("高频加载:")
         for t in stats["top_loaded"][:10]:
             print(f"  - {t['name']}: {t['loads']} 次")
+    if stats.get("top_mcp_tools"):
+        print("高频网关 MCP 工具:")
+        for m in stats["top_mcp_tools"][:10]:
+            print(f"  - {m['name']}: {m['calls']} 次")
     if stats["recalled_never_loaded"]:
         print("召回但从未加载（建议检查 description）:")
         for r in stats["recalled_never_loaded"]:
@@ -282,7 +287,7 @@ def _cmd_mcp_add(args: argparse.Namespace) -> int:
         agents=agents,
         enabled=not args.disabled,
     )
-    print(f"已登记 MCP 服务 {entry['name']} ({entry['transport']})，运行 `skillhub sync-mcp --dry-run` 预览分发。")
+    print(f"已登记 MCP 服务 {entry['name']} ({entry['transport']})，运行 `skillhub mcp-refresh {entry['name']}` 预热网关缓存（或 `skillhub sync-mcp --dry-run` 预览分发）。")
     return 0
 
 
@@ -291,6 +296,39 @@ def _cmd_mcp_remove(args: argparse.Namespace) -> int:
     removed = remove_mcp_server(root, args.name)
     print(f"已从清单移除 MCP 服务 {removed['name']}。")
     return 0
+
+
+def _cmd_mcp_refresh(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    server = SkillHubMCPServer(skills_root=root)
+    try:
+        allowed = server._get_allowed_mcp_servers("all")
+        if args.name:
+            if args.name not in allowed:
+                raise ValueError(f"未找到已启用的 MCP 服务: {args.name}")
+            targets = {args.name: allowed[args.name]}
+        else:
+            targets = allowed
+        if not targets:
+            print("尚未登记已启用的 MCP 服务。")
+            return 0
+        errors = server.refresh_mcp_catalog(targets, force=True)
+        counts = count_cached_mcp_tools(server.conn)
+    finally:
+        server.close()
+    summary = {
+        name: {"cached_tools": counts.get(name, 0), "error": errors.get(name)}
+        for name in sorted(targets.keys())
+    }
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 1 if errors else 0
+    for name, info in summary.items():
+        if info["error"]:
+            print(f"  - {name}: ERROR ({info['error']})")
+        else:
+            print(f"  - {name}: 已缓存 {info['cached_tools']} 个工具")
+    return 1 if errors else 0
 
 
 def _cmd_sync_mcp(args: argparse.Namespace) -> int:
@@ -407,6 +445,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("mcp-remove", help="从清单移除 MCP 服务")
     sp.add_argument("name")
     sp.set_defaults(func=_cmd_mcp_remove)
+
+    sp = sub.add_parser("mcp-refresh", help="刷新层级2网关的上游 MCP 工具目录缓存")
+    sp.add_argument("name", nargs="?", help="可选：仅刷新指定 MCP 服务")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_mcp_refresh)
 
     sp = sub.add_parser("sync-mcp", help="将 skillhub.json 中的 MCP 服务同步到各 Agent 客户端")
     sp.add_argument("--dry-run", action="store_true", help="仅预览变更，不写入文件")

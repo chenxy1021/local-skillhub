@@ -106,9 +106,157 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_events(ts);
         CREATE INDEX IF NOT EXISTS idx_telemetry_type_skill ON telemetry_events(event_type, skill_name);
+
+        CREATE TABLE IF NOT EXISTS mcp_tools (
+            server TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            input_schema_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (server, tool_name)
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS mcp_tools_fts USING fts5(
+            server,
+            tool_name,
+            name_tokens,
+            desc_tokens,
+            tokenize = 'unicode61'
+        );
         """
     )
     conn.commit()
+
+
+def upsert_mcp_tools(conn: sqlite3.Connection, server: str, tools: list[dict[str, Any]]) -> int:
+    """Replace cached tools for a single upstream MCP server."""
+    now = time.time()
+    inserted = 0
+    with conn:
+        conn.execute("DELETE FROM mcp_tools WHERE server = ?", (server,))
+        conn.execute("DELETE FROM mcp_tools_fts WHERE server = ?", (server,))
+        for t in tools:
+            t_name = str(t.get("name") or "").strip()
+            if not t_name:
+                continue
+            desc = str(t.get("description") or "").strip()
+            schema = t.get("inputSchema") or {}
+            conn.execute(
+                """
+                INSERT INTO mcp_tools (server, tool_name, description, input_schema_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (server, t_name, desc, json.dumps(schema, ensure_ascii=False), now),
+            )
+            conn.execute(
+                """
+                INSERT INTO mcp_tools_fts (server, tool_name, name_tokens, desc_tokens)
+                VALUES (?, ?, ?, ?)
+                """,
+                (server, t_name, tokenize_for_fts(f"{server} {t_name}"), tokenize_for_fts(desc)),
+            )
+            inserted += 1
+    return inserted
+
+
+def count_cached_mcp_tools(conn: sqlite3.Connection) -> dict[str, int]:
+    rows = conn.execute("SELECT server, COUNT(*) AS cnt FROM mcp_tools GROUP BY server").fetchall()
+    return {r["server"]: int(r["cnt"]) for r in rows}
+
+
+def search_mcp_tools_db(
+    conn: sqlite3.Connection,
+    query: str,
+    allowed_servers: set[str],
+    server_filter: str | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Hybrid search over cached upstream MCP tools."""
+    limit = max(1, min(int(limit or 8), 30))
+    if not allowed_servers:
+        return []
+    if server_filter:
+        if server_filter not in allowed_servers:
+            return []
+        target_servers = {server_filter}
+    else:
+        target_servers = allowed_servers
+
+    rows = conn.execute("SELECT * FROM mcp_tools ORDER BY lower(server), lower(tool_name)").fetchall()
+    candidates = [
+        {
+            "server": r["server"],
+            "tool": r["tool_name"],
+            "description": r["description"],
+            "inputSchema": json.loads(r["input_schema_json"] or "{}"),
+        }
+        for r in rows
+        if r["server"] in target_servers
+    ]
+    if not candidates:
+        return []
+
+    query = (query or "").strip()
+    if not query:
+        return candidates[:limit]
+
+    raw_tokens = tokenize_for_fts(query).split()
+    terms: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        clean = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", tok.lower())
+        if clean and clean not in seen:
+            seen.add(clean)
+            terms.append(clean)
+    terms = terms[:32]
+
+    fts_scores: dict[tuple[str, str], float] = {}
+    if terms:
+        expr = " OR ".join(f'"{t}"' for t in terms)
+        try:
+            f_rows = conn.execute(
+                """
+                SELECT server, tool_name, bm25(mcp_tools_fts, 0.0, 0.0, 5.0, 2.5) AS rank
+                FROM mcp_tools_fts
+                WHERE mcp_tools_fts MATCH ?
+                ORDER BY rank ASC
+                LIMIT 60
+                """,
+                (expr,),
+            ).fetchall()
+            raw_vals = [max(0.0, -float(r["rank"])) for r in f_rows]
+            denom = max(raw_vals) if raw_vals and max(raw_vals) > 0 else 1.0
+            for r, val in zip(f_rows, raw_vals):
+                fts_scores[(r["server"], r["tool_name"])] = val / denom
+        except sqlite3.OperationalError:
+            fts_scores = {}
+
+    q_lower = query.lower()
+    meaningful = [t for t in terms if len(t) >= 2] or terms
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for item in candidates:
+        s_l = item["server"].lower()
+        t_l = item["tool"].lower()
+        d_l = item["description"].lower()
+        combined = f"{s_l} {t_l} {d_l}"
+        score = 0.0
+        if q_lower == t_l or q_lower == f"{s_l}/{t_l}":
+            score += 5.0
+        elif t_l in q_lower or q_lower in t_l or q_lower in s_l:
+            score += 2.2
+        if len(q_lower) >= 2 and q_lower in d_l:
+            score += 1.5
+        score += 2.2 * fts_scores.get((item["server"], item["tool"]), 0.0)
+        if meaningful:
+            hits = sum(1 for t in meaningful if t in combined)
+            score += 2.0 * (hits / len(meaningful))
+        if score > 0.05:
+            out = dict(item)
+            out["score"] = round(score, 4)
+            scored.append((out["score"], out))
+
+    scored.sort(key=lambda x: (-x[0], x[1]["server"].lower(), x[1]["tool"].lower()))
+    return [x[1] for x in scored[:limit]]
 
 
 def rebuild_index(conn: sqlite3.Connection, records: list[SkillRecord]) -> int:
@@ -307,13 +455,32 @@ def compute_stats(
     }
     unused_skills = [name for name in all_skills if name not in recently_loaded]
 
+    mcp_call_count = conn.execute(
+        "SELECT COUNT(*) FROM telemetry_events WHERE event_type = 'mcp_call' AND ts >= ?",
+        (since,),
+    ).fetchone()[0]
+    top_mcp_rows = conn.execute(
+        """
+        SELECT skill_name, COUNT(*) AS cnt, MAX(ts) AS last_ts
+        FROM telemetry_events
+        WHERE event_type = 'mcp_call' AND ts >= ? AND skill_name != ''
+        GROUP BY skill_name
+        ORDER BY cnt DESC, last_ts DESC
+        LIMIT 20
+        """,
+        (since,),
+    ).fetchall()
+    top_mcp_tools = [{"name": r["skill_name"], "calls": r["cnt"], "last_used": r["last_ts"]} for r in top_mcp_rows]
+
     return {
         "window_days": days,
         "unused_window_days": unused_days,
         "total_indexed_skills": len(all_skills),
         "searches": search_count,
         "loads": load_count,
+        "mcp_calls": mcp_call_count,
         "top_loaded": top_loaded,
+        "top_mcp_tools": top_mcp_tools,
         "by_agent": by_agent,
         "recalled_never_loaded": recalled_never_loaded,
         "unused_skills": unused_skills,

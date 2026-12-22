@@ -242,6 +242,178 @@ class SkillHubTestCase(unittest.TestCase):
         for c in res2["clients"]:
             self.assertEqual(c["action"], "unchanged")
 
+    def test_level2_mcp_gateway_stdio_self_hosting(self) -> None:
+        import sys
+        from skillhub.mcp_sync import add_mcp_server
+
+        repo_root = Path(__file__).resolve().parent.parent
+        outer_root = Path(self._tmp.name) / "outer-skills"
+        outer_root.mkdir(parents=True)
+
+        add_mcp_server(
+            outer_root,
+            "inner-hub",
+            command=sys.executable,
+            args=["-m", "skillhub", "--root", str(self.root), "mcp"],
+            cwd=str(repo_root),
+        )
+
+        gateway_srv = SkillHubMCPServer(skills_root=outer_root)
+        try:
+            # 1. list_mcp_servers does not connect yet (cached_tools == 0)
+            list_resp = gateway_srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "list_mcp_servers", "arguments": {"agent": "claude"}},
+                }
+            )
+            listed = json.loads(list_resp["result"]["content"][0]["text"])
+            self.assertEqual(listed["count"], 1)
+            self.assertEqual(listed["servers"][0]["name"], "inner-hub")
+            self.assertEqual(listed["servers"][0]["cached_tools"], 0)
+
+            # 2. search_mcp_tools lazily connects, caches tools, and matches
+            search_resp = gateway_srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_mcp_tools",
+                        "arguments": {"query": "search_skills", "agent": "claude"},
+                    },
+                }
+            )
+            found = json.loads(search_resp["result"]["content"][0]["text"])
+            self.assertGreaterEqual(found["count"], 1)
+            self.assertEqual(found["results"][0]["server"], "inner-hub")
+            self.assertEqual(found["results"][0]["tool"], "search_skills")
+
+            # 3. call_mcp_tool forwards to upstream stdio MCP and logs mcp_call telemetry
+            call_resp = gateway_srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "call_mcp_tool",
+                        "arguments": {
+                            "server": "inner-hub",
+                            "tool": "search_skills",
+                            "arguments": {"query": "剪辑字幕", "agent": "claude"},
+                            "agent": "claude",
+                        },
+                    },
+                }
+            )
+            self.assertFalse(call_resp["result"].get("isError", False))
+            inner_payload = json.loads(call_resp["result"]["content"][0]["text"])
+            self.assertEqual(inner_payload["results"][0]["name"], "ffmpeg-skill")
+
+            stats = compute_stats(gateway_srv.conn, days=30, unused_days=30)
+            self.assertEqual(stats["mcp_calls"], 1)
+            self.assertEqual(stats["top_mcp_tools"][0]["name"], "mcp:inner-hub/search_skills")
+        finally:
+            gateway_srv.close()
+
+    def test_level2_mcp_gateway_http_sse(self) -> None:
+        from unittest.mock import patch
+        from skillhub.mcp_sync import add_mcp_server
+
+        seen_sessions: list[str | None] = []
+
+        class _FakeHTTPResp:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+                self.status = status
+                self.headers = headers
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> _FakeHTTPResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def fake_urlopen(req: object, timeout: float = 30.0) -> _FakeHTTPResp:
+            body = json.loads(req.data.decode("utf-8"))  # type: ignore[attr-defined]
+            method = body.get("method")
+            req_id = body.get("id")
+            seen_sessions.append(req.get_header("Mcp-session-id"))  # type: ignore[attr-defined]
+
+            if method == "notifications/initialized":
+                return _FakeHTTPResp(202, {}, b"")
+            if method == "initialize":
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+                return _FakeHTTPResp(
+                    200,
+                    {"Content-Type": "application/json", "Mcp-Session-Id": "sess-42"},
+                    json.dumps(resp).encode("utf-8"),
+                )
+            if method == "tools/list":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "query_wx_doc",
+                                "description": "检索微信小程序与小游戏官方文档",
+                                "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                            }
+                        ]
+                    },
+                }
+                sse = f"event: message\ndata: {json.dumps(resp, ensure_ascii=False)}\n\n".encode("utf-8")
+                return _FakeHTTPResp(200, {"Content-Type": "text/event-stream"}, sse)
+            if method == "tools/call":
+                q = (body.get("params") or {}).get("arguments", {}).get("q", "")
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": f"doc-hit:{q}"}], "isError": False},
+                }
+                sse = f"event: message\ndata: {json.dumps(resp, ensure_ascii=False)}\n\n".encode("utf-8")
+                return _FakeHTTPResp(200, {"Content-Type": "text/event-stream"}, sse)
+            raise AssertionError(f"Unexpected method: {method}")
+
+        add_mcp_server(self.root, "mock-wx", url="file:///tmp/mock-wx-mcp")
+        srv = SkillHubMCPServer(skills_root=self.root)
+        try:
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                s_resp = srv.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 21,
+                        "method": "tools/call",
+                        "params": {"name": "search_mcp_tools", "arguments": {"query": "小程序文档", "agent": "codex"}},
+                    }
+                )
+                s_data = json.loads(s_resp["result"]["content"][0]["text"])
+                self.assertEqual(s_data["results"][0]["server"], "mock-wx")
+                self.assertEqual(s_data["results"][0]["tool"], "query_wx_doc")
+
+                c_resp = srv.handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 22,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "call_mcp_tool",
+                            "arguments": {"server": "mock-wx", "tool": "query_wx_doc", "arguments": {"q": "wx.login"}, "agent": "codex"},
+                        },
+                    }
+                )
+                self.assertEqual(c_resp["result"]["content"][0]["text"], "doc-hit:wx.login")
+                self.assertIsNone(seen_sessions[0])
+                self.assertIn("sess-42", seen_sessions[1:])
+        finally:
+            srv.close()
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],

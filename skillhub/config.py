@@ -52,17 +52,17 @@ DEFAULT_AGENT_TARGETS: list[dict[str, Any]] = [
     },
 ]
 
-DEFAULT_ROUTING_PROTOCOL = """## Skill Routing & Management (local-skillhub)
+DEFAULT_ROUTING_PROTOCOL = """## Skill & MCP Routing (local-skillhub)
 
-- 唯一事实源：`~/.agents/skills`（通过 `skillhub-mcp` 统一检索与按需加载）。
+- 唯一事实源：`~/.agents/skills`（`skillhub` 同时作为技能路由器与 MCP 聚合网关）。
 - **调用技能**：涉及外部工具、本地 CLI、私有平台接口或专项工作流时，先调用 `search_skills(query, agent)` 检索；命中后再调用 `load_skill(name)` 读取完整 `SKILL.md` 执行。通用编程、分析与写作优先直接完成，不必硬套技能。
-- **新增 / 删除 / 更新技能（禁止散装到各 Agent 私有目录）**：
+- **调用上游 MCP 工具（网关按需代理）**：需要外部 MCP 能力（如文档检索、平台工具）时，先调用 `search_mcp_tools(query, agent)` 发现工具与参数 schema，再调用 `call_mcp_tool(server, tool, arguments, agent)` 执行；不确定装了哪些上游 MCP 可先调 `list_mcp_servers`。
+- **新增 / 维护技能与 MCP（禁止散装到各 Agent 私有目录）**：
   - Git 技能：`python3 -m skillhub install <git-url> [--subdir <path>] [--name <name>]`
   - 本地自写技能：放入 `~/.agents/skills/<name>/SKILL.md`，然后运行 `python3 -m skillhub scan`
   - 项目级/外部技能：登记到 `~/.agents/skills/skillhub.json` 的 `external_skills`，然后运行 `python3 -m skillhub scan`
-  - 英文描述技能：顺手在 `SKILL.md` frontmatter 或 `skillhub.json` 补中文 `tags` 以保证中文检索命中
-  - 卸载/查更新/升级：`remove <name>` / `check` / `update`；如需刷新各 Agent 指令计数，再运行 `sync`
-- **新增 / 同步 MCP 服务**：统一用 `python3 -m skillhub mcp-add <name> (--url <url> | --command <cmd>)` 登记到 `skillhub.json`，再运行 `python3 -m skillhub sync-mcp --dry-run` 预览后 `sync-mcp` 分发到各 Agent。
+  - 新增 MCP 服务（无需改 6 个 Agent 配置）：`python3 -m skillhub mcp-add <name> (--url <url> | --command <cmd>)` 后运行 `python3 -m skillhub mcp-refresh <name>`，即可直接通过 `skillhub` 网关按需调用
+  - 英文描述技能：顺手补中文 `tags` 以保证中文检索命中；卸载/查更新/升级用 `remove` / `check` / `update`
 """
 
 

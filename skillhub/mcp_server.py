@@ -1,7 +1,8 @@
-"""Pure-stdlib stdio JSON-RPC 2.0 MCP Server for local-skillhub."""
+"""Pure-stdlib stdio JSON-RPC 2.0 MCP Server + Level 2 Aggregator Gateway for local-skillhub."""
 
 from __future__ import annotations
 
+import atexit
 import json
 import sys
 from pathlib import Path
@@ -11,12 +12,17 @@ from skillhub import __version__
 from skillhub.config import load_manifest, resolve_skills_root
 from skillhub.db import (
     compute_stats,
+    count_cached_mcp_tools,
     get_indexed_skill,
     list_indexed_skills,
     log_telemetry,
     open_db,
     rebuild_index,
+    search_mcp_tools_db,
+    upsert_mcp_tools,
 )
+from skillhub.mcp_gateway import MCPGateway
+from skillhub.mcp_sync import _applies_to_client
 from skillhub.parser import scan_all_skills
 from skillhub.search import search_skills
 
@@ -67,8 +73,53 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "list_mcp_servers",
+        "description": "List all upstream MCP servers managed by the local-skillhub gateway without connecting to them.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "description": "Calling agent name (optional)."},
+            },
+        },
+    },
+    {
+        "name": "search_mcp_tools",
+        "description": (
+            "Search tools across all registered upstream MCP servers (lazy-loading their tool catalogs into cache). "
+            "Returns matching tool names, descriptions, and inputSchemas for use with call_mcp_tool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What tool capability you need (Chinese or English)."},
+                "server": {"type": "string", "description": "Optional upstream MCP server name filter."},
+                "agent": {"type": "string", "description": "Calling agent name."},
+                "limit": {"type": "integer", "description": "Max tools to return (default 8).", "default": 8},
+                "refresh": {"type": "boolean", "description": "Force re-fetching tools/list from upstream MCPs.", "default": False},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "call_mcp_tool",
+        "description": (
+            "Invoke a tool on an upstream MCP server through the local-skillhub gateway (lazy connection + telemetry). "
+            "Use search_mcp_tools first to discover the server, tool name, and inputSchema."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "Upstream MCP server name from list_mcp_servers/search_mcp_tools."},
+                "tool": {"type": "string", "description": "Exact tool name on that server."},
+                "arguments": {"type": "object", "description": "JSON arguments matching the tool's inputSchema.", "default": {}},
+                "agent": {"type": "string", "description": "Calling agent name."},
+            },
+            "required": ["server", "tool"],
+        },
+    },
+    {
         "name": "skill_stats",
-        "description": "Return skill usage statistics, top loaded skills, and unused skills.",
+        "description": "Return skill and MCP tool usage statistics, top loaded skills, and unused skills.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -83,6 +134,8 @@ class SkillHubMCPServer:
     def __init__(self, skills_root: Path | None = None) -> None:
         self.skills_root = resolve_skills_root(skills_root)
         self.conn = open_db(self.skills_root)
+        self.gateway = MCPGateway()
+        atexit.register(self.gateway.close_all)
         # Ensure index is populated on startup
         if self.conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 0:
             manifest = load_manifest(self.skills_root)
@@ -90,7 +143,40 @@ class SkillHubMCPServer:
             rebuild_index(self.conn, records)
 
     def close(self) -> None:
+        self.gateway.close_all()
         self.conn.close()
+
+    def _get_allowed_mcp_servers(self, agent: str) -> dict[str, dict[str, Any]]:
+        manifest = load_manifest(self.skills_root)
+        servers = manifest.get("mcp_servers", {})
+        result: dict[str, dict[str, Any]] = {}
+        for name, cfg in sorted(servers.items()):
+            if not cfg.get("enabled", True):
+                continue
+            if agent and agent not in ("all", "unknown"):
+                if not _applies_to_client(cfg, agent):
+                    continue
+            result[name] = cfg
+        return result
+
+    def refresh_mcp_catalog(
+        self,
+        servers: dict[str, dict[str, Any]],
+        force: bool = False,
+    ) -> dict[str, str]:
+        """Lazily populate mcp_tools cache for any uncached (or forced) upstream servers."""
+        cached_counts = count_cached_mcp_tools(self.conn)
+        errors: dict[str, str] = {}
+        for s_name, cfg in servers.items():
+            if not force and cached_counts.get(s_name, 0) > 0:
+                continue
+            try:
+                client = self.gateway.get_client(s_name, cfg)
+                tools = client.list_tools(timeout=30.0)
+                upsert_mcp_tools(self.conn, s_name, tools)
+            except Exception as exc:
+                errors[s_name] = str(exc)
+        return errors
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         method = msg.get("method")
@@ -191,6 +277,91 @@ class SkillHubMCPServer:
                 for i in items
             ]
             return self._text_result(json.dumps({"count": len(summary), "skills": summary}, ensure_ascii=False, indent=2))
+
+        if tool_name == "list_mcp_servers":
+            agent = str(args.get("agent") or "all")
+            allowed = self._get_allowed_mcp_servers(agent)
+            cached = count_cached_mcp_tools(self.conn)
+            items = [
+                {
+                    "name": name,
+                    "transport": cfg.get("transport") or ("http" if cfg.get("url") else "stdio"),
+                    "target": cfg.get("url") or cfg.get("command", ""),
+                    "cached_tools": cached.get(name, 0),
+                }
+                for name, cfg in allowed.items()
+            ]
+            return self._text_result(json.dumps({"count": len(items), "servers": items}, ensure_ascii=False, indent=2))
+
+        if tool_name == "search_mcp_tools":
+            query = str(args.get("query") or "")
+            server_filter = str(args.get("server") or "").strip() or None
+            agent = str(args.get("agent") or "unknown")
+            limit = int(args.get("limit") or 8)
+            refresh = bool(args.get("refresh", False))
+
+            allowed = self._get_allowed_mcp_servers(agent)
+            if server_filter:
+                if server_filter not in allowed:
+                    return self._text_result(
+                        json.dumps({"error": f"MCP server not found or not enabled: {server_filter}"}, ensure_ascii=False),
+                        is_error=True,
+                    )
+                to_refresh = {server_filter: allowed[server_filter]}
+            else:
+                to_refresh = allowed
+
+            errors = self.refresh_mcp_catalog(to_refresh, force=refresh)
+            hits = search_mcp_tools_db(
+                self.conn,
+                query=query,
+                allowed_servers=set(allowed.keys()),
+                server_filter=server_filter,
+                limit=limit,
+            )
+            log_telemetry(
+                self.conn,
+                event_type="mcp_search",
+                agent=agent,
+                query=query,
+                candidates=[f"{h['server']}/{h['tool']}" for h in hits],
+            )
+            payload: dict[str, Any] = {"query": query, "count": len(hits), "results": hits}
+            if errors:
+                payload["refresh_errors"] = errors
+            return self._text_result(json.dumps(payload, ensure_ascii=False, indent=2))
+
+        if tool_name == "call_mcp_tool":
+            server_name = str(args.get("server") or "").strip()
+            target_tool = str(args.get("tool") or "").strip()
+            tool_args = args.get("arguments") or {}
+            agent = str(args.get("agent") or "unknown")
+            if not isinstance(tool_args, dict):
+                return self._text_result("arguments must be a JSON object", is_error=True)
+
+            allowed = self._get_allowed_mcp_servers(agent)
+            if server_name not in allowed:
+                return self._text_result(
+                    json.dumps({"error": f"MCP server not found or not enabled: {server_name}"}, ensure_ascii=False),
+                    is_error=True,
+                )
+            try:
+                client = self.gateway.get_client(server_name, allowed[server_name])
+                upstream_res = client.call_tool(target_tool, tool_args, timeout=60.0)
+            except Exception as exc:
+                return self._text_result(
+                    json.dumps({"error": str(exc)}, ensure_ascii=False),
+                    is_error=True,
+                )
+            log_telemetry(
+                self.conn,
+                event_type="mcp_call",
+                agent=agent,
+                skill_name=f"mcp:{server_name}/{target_tool}",
+            )
+            if isinstance(upstream_res, dict) and isinstance(upstream_res.get("content"), list):
+                return upstream_res
+            return self._text_result(json.dumps(upstream_res, ensure_ascii=False, indent=2))
 
         if tool_name == "skill_stats":
             days = int(args.get("days") or 30)
