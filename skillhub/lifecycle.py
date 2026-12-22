@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -166,10 +167,42 @@ def remove_skill(skills_root: Path, name: str) -> dict[str, Any]:
     }
 
 
-def check_updates(skills_root: Path, name: str | None = None) -> list[dict[str, Any]]:
-    """Check upstream Git repositories for newer commits without modifying local files."""
+def _fetch_remote_commits(
+    pairs: set[tuple[str, str]],
+    max_workers: int = 8,
+) -> dict[tuple[str, str], tuple[str, str | None]]:
+    """Query each unique (url, ref) pair once in parallel via `git ls-remote`."""
+    if not pairs:
+        return {}
+
+    def _query(url: str, ref: str) -> tuple[str, str | None]:
+        try:
+            _validate_git_arg(url, "git url")
+            _validate_git_arg(ref, "git ref")
+            out = _run_git(["ls-remote", "--", url, ref], timeout=20)
+            remote_commit = out.splitlines()[0].split()[0] if out.strip() else ""
+            return remote_commit, None
+        except Exception as exc:
+            return "", str(exc)
+
+    results: dict[tuple[str, str], tuple[str, str | None]] = {}
+    workers = max(1, min(max_workers, len(pairs)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {pool.submit(_query, u, r): (u, r) for u, r in pairs}
+        for fut in as_completed(future_map):
+            key = future_map[fut]
+            results[key] = fut.result()
+    return results
+
+
+def check_updates(
+    skills_root: Path,
+    name: str | None = None,
+    max_workers: int = 8,
+) -> list[dict[str, Any]]:
+    """Check upstream Git repositories (deduplicated by repo+ref, concurrent)."""
     manifest = load_manifest(skills_root)
-    results: list[dict[str, Any]] = []
+    targets: list[tuple[str, str, str, str]] = []
     for s_name, entry in sorted(manifest.get("skills", {}).items()):
         if name and s_name != name:
             continue
@@ -178,11 +211,17 @@ def check_updates(skills_root: Path, name: str | None = None) -> list[dict[str, 
         url = str(entry["source_url"])
         ref = str(entry.get("ref") or "HEAD")
         local_commit = str(entry.get("commit") or "")
-        try:
-            _validate_git_arg(url, "git url")
-            _validate_git_arg(ref, "git ref")
-            out = _run_git(["ls-remote", "--", url, ref], timeout=20)
-            remote_commit = out.split()[0] if out else ""
+        targets.append((s_name, url, ref, local_commit))
+
+    unique_pairs = {(u, r) for _, u, r, _ in targets}
+    remote_map = _fetch_remote_commits(unique_pairs, max_workers=max_workers)
+
+    results: list[dict[str, Any]] = []
+    for s_name, url, ref, local_commit in targets:
+        remote_commit, err = remote_map[(url, ref)]
+        if err is not None:
+            results.append({"name": s_name, "status": "error", "error": err})
+        else:
             status = "up_to_date" if remote_commit and remote_commit == local_commit else "update_available"
             results.append(
                 {
@@ -192,47 +231,102 @@ def check_updates(skills_root: Path, name: str | None = None) -> list[dict[str, 
                     "status": status,
                 }
             )
-        except Exception as exc:
-            results.append({"name": s_name, "status": "error", "error": str(exc)})
     return results
 
 
 def update_skills(skills_root: Path, name: str | None = None) -> list[dict[str, Any]]:
-    """Update git-sourced skills and store previous_commit for rollback."""
+    """Update git-sourced skills (deduplicates clones per repo+ref and skips up-to-date skills)."""
     manifest = load_manifest(skills_root)
-    updated: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
     for s_name, entry in sorted(manifest.get("skills", {}).items()):
         if name and s_name != name:
             continue
         if entry.get("source_type") != "git" or not entry.get("source_url"):
             continue
-        old_commit = str(entry.get("commit") or "")
         url = str(entry["source_url"])
         ref = str(entry.get("ref") or "")
-        subdir = str(entry.get("subdir") or "") or None
-        tier = str(entry.get("tier") or "routed")
-        new_entry = install_skill(
-            skills_root=skills_root,
-            source=url,
-            name=s_name,
-            subdir=subdir,
-            ref=ref or None,
-            tier=tier,
-            force=True,
-        )
-        # Preserve previous_commit if commit changed
-        m2 = load_manifest(skills_root)
-        if old_commit and old_commit != new_entry.get("commit"):
-            m2["skills"][s_name]["previous_commit"] = old_commit
-            save_manifest(skills_root, m2)
-        updated.append(
-            {
-                "name": s_name,
-                "old_commit": old_commit[:10],
-                "new_commit": str(new_entry.get("commit", ""))[:10],
-                "changed": old_commit != new_entry.get("commit"),
-            }
-        )
+        grouped.setdefault((url, ref), []).append((s_name, entry))
+
+    if not grouped:
+        return []
+
+    remote_map = _fetch_remote_commits({(u, r or "HEAD") for u, r in grouped})
+    updated: list[dict[str, Any]] = []
+    manifest_dirty = False
+
+    for (url, ref), items in grouped.items():
+        remote_commit, err = remote_map[(url, ref or "HEAD")]
+        if err is not None:
+            raise RuntimeError(f"检查上游失败 ({url}): {err}")
+
+        need_clone: list[tuple[str, dict[str, Any]]] = []
+        for s_name, entry in items:
+            old_commit = str(entry.get("commit") or "")
+            dest = skills_root / s_name
+            if remote_commit and old_commit == remote_commit and dest.is_dir():
+                updated.append(
+                    {
+                        "name": s_name,
+                        "old_commit": old_commit[:10],
+                        "new_commit": old_commit[:10],
+                        "changed": False,
+                    }
+                )
+            else:
+                need_clone.append((s_name, entry))
+
+        if not need_clone:
+            continue
+
+        _validate_git_arg(url, "git url")
+        if ref:
+            _validate_git_arg(ref, "git ref")
+
+        with tempfile.TemporaryDirectory(prefix="skillhub-update-") as tmp:
+            clone_dir = Path(tmp) / "repo"
+            clone_cmd = ["clone", "--depth", "1"]
+            if ref:
+                clone_cmd.extend(["--branch", ref])
+            clone_cmd.extend(["--", url, str(clone_dir)])
+            _run_git(clone_cmd)
+            new_commit = _run_git(["rev-parse", "HEAD"], cwd=clone_dir)
+
+            for s_name, entry in need_clone:
+                _validate_skill_name(s_name)
+                dest = skills_root / s_name
+                _ensure_within_root(skills_root, dest)
+                subdir = str(entry.get("subdir") or "")
+                src_dir = (clone_dir / subdir).resolve() if subdir else clone_dir.resolve()
+                if not src_dir.is_relative_to(clone_dir.resolve()):
+                    raise ValueError(f"非法 subdir 路径: {subdir}")
+                if not (src_dir / "SKILL.md").is_file():
+                    raise FileNotFoundError(f"源目录中未找到 SKILL.md: {src_dir}")
+                if dest.is_symlink():
+                    dest.unlink()
+                elif dest.exists():
+                    shutil.rmtree(dest)
+                shutil.copytree(src_dir, dest, ignore=shutil.ignore_patterns(".git"))
+
+                old_commit = str(entry.get("commit") or "")
+                if old_commit and old_commit != new_commit:
+                    entry["previous_commit"] = old_commit
+                entry["commit"] = new_commit
+                entry["content_hash"] = compute_skill_hash(dest)
+                entry["installed_at"] = int(time.time())
+                manifest["skills"][s_name] = entry
+                manifest_dirty = True
+                updated.append(
+                    {
+                        "name": s_name,
+                        "old_commit": old_commit[:10],
+                        "new_commit": new_commit[:10],
+                        "changed": old_commit != new_commit,
+                    }
+                )
+
+    if manifest_dirty:
+        save_manifest(skills_root, manifest)
+    updated.sort(key=lambda x: x["name"].lower())
     return updated
 
 

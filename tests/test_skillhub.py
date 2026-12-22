@@ -169,6 +169,25 @@ class SkillHubTestCase(unittest.TestCase):
         finally:
             server.close()
 
+    def test_check_updates_deduplicates_shared_repo(self) -> None:
+        from unittest.mock import patch
+        from skillhub.lifecycle import check_updates
+
+        manifest = load_manifest(self.root)
+        manifest["skills"] = {
+            "s1": {"name": "s1", "source_type": "git", "source_url": "file:///tmp/mono.git", "commit": "aaa111"},
+            "s2": {"name": "s2", "source_type": "git", "source_url": "file:///tmp/mono.git", "commit": "bbb222"},
+            "s3": {"name": "s3", "source_type": "git", "source_url": "file:///tmp/mono.git", "commit": "aaa111"},
+        }
+        save_manifest(self.root, manifest)
+
+        with patch("skillhub.lifecycle._run_git", return_value="aaa111\tHEAD") as mock_git:
+            res = check_updates(self.root)
+
+        self.assertEqual(mock_git.call_count, 1)
+        by_name = {r["name"]: r["status"] for r in res}
+        self.assertEqual(by_name, {"s1": "up_to_date", "s2": "update_available", "s3": "up_to_date"})
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],
