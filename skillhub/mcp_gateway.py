@@ -56,6 +56,8 @@ class StdioMCPClient:
     def __init__(self, name: str, cfg: dict[str, Any]) -> None:
         self.name = name
         self.cfg = cfg
+        self.startup_timeout = float(cfg.get("startup_timeout") or 30.0)
+        self.tool_timeout = float(cfg.get("tool_timeout") or 60.0)
         self.proc: subprocess.Popen[bytes] | None = None
         self._buf = bytearray()
         self._req_id = 0
@@ -161,16 +163,18 @@ class StdioMCPClient:
             if isinstance(msg, dict) and msg.get("id") == req_id:
                 return msg
 
-    def list_tools(self, timeout: float = 30.0) -> list[dict[str, Any]]:
-        self._ensure_started(timeout=timeout)
-        resp = self._request("tools/list", {}, timeout=timeout)
+    def list_tools(self, timeout: float | None = None) -> list[dict[str, Any]]:
+        t = self.startup_timeout if timeout is None else float(timeout)
+        self._ensure_started(timeout=t)
+        resp = self._request("tools/list", {}, timeout=t)
         if "error" in resp:
             raise RuntimeError(f"MCP {self.name} tools/list 失败: {resp['error']}")
         return list((resp.get("result") or {}).get("tools") or [])
 
-    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-        self._ensure_started(timeout=min(timeout, 30.0))
-        resp = self._request("tools/call", {"name": tool_name, "arguments": arguments}, timeout=timeout)
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        t = self.tool_timeout if timeout is None else float(timeout)
+        self._ensure_started(timeout=self.startup_timeout)
+        resp = self._request("tools/call", {"name": tool_name, "arguments": arguments}, timeout=t)
         if "error" in resp:
             raise RuntimeError(f"MCP {self.name}/{tool_name} 调用失败: {resp['error']}")
         return dict(resp.get("result") or {})
@@ -201,6 +205,8 @@ class HttpMCPClient:
     def __init__(self, name: str, cfg: dict[str, Any]) -> None:
         self.name = name
         self.cfg = cfg
+        self.startup_timeout = float(cfg.get("startup_timeout") or 30.0)
+        self.tool_timeout = float(cfg.get("tool_timeout") or 60.0)
         self.url = str(cfg.get("url") or "").strip()
         if not self.url:
             raise ValueError(f"HTTP MCP {name} 缺少 url")
@@ -277,19 +283,21 @@ class HttpMCPClient:
             pass
         self._initialized = True
 
-    def list_tools(self, timeout: float = 30.0) -> list[dict[str, Any]]:
-        self._ensure_initialized(timeout=timeout)
+    def list_tools(self, timeout: float | None = None) -> list[dict[str, Any]]:
+        t = self.startup_timeout if timeout is None else float(timeout)
+        self._ensure_initialized(timeout=t)
         req_id = self._next_id()
         resp = self._post(
             {"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}},
-            timeout=timeout,
+            timeout=t,
         )
         if "error" in resp:
             raise RuntimeError(f"HTTP MCP {self.name} tools/list 失败: {resp['error']}")
         return list((resp.get("result") or {}).get("tools") or [])
 
-    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
-        self._ensure_initialized(timeout=min(timeout, 30.0))
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        t = self.tool_timeout if timeout is None else float(timeout)
+        self._ensure_initialized(timeout=self.startup_timeout)
         req_id = self._next_id()
         resp = self._post(
             {
@@ -298,7 +306,7 @@ class HttpMCPClient:
                 "method": "tools/call",
                 "params": {"name": tool_name, "arguments": arguments},
             },
-            timeout=timeout,
+            timeout=t,
         )
         if "error" in resp:
             raise RuntimeError(f"HTTP MCP {self.name}/{tool_name} 调用失败: {resp['error']}")

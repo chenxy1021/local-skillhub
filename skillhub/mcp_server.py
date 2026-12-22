@@ -172,7 +172,7 @@ class SkillHubMCPServer:
                 continue
             try:
                 client = self.gateway.get_client(s_name, cfg)
-                tools = client.list_tools(timeout=30.0)
+                tools = client.list_tools()
                 upsert_mcp_tools(self.conn, s_name, tools)
             except Exception as exc:
                 errors[s_name] = str(exc)
@@ -347,7 +347,7 @@ class SkillHubMCPServer:
                 )
             try:
                 client = self.gateway.get_client(server_name, allowed[server_name])
-                upstream_res = client.call_tool(target_tool, tool_args, timeout=60.0)
+                upstream_res = client.call_tool(target_tool, tool_args)
             except Exception as exc:
                 return self._text_result(
                     json.dumps({"error": str(exc)}, ensure_ascii=False),

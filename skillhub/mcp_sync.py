@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import tomllib
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None  # type: ignore[assignment]
 
 from skillhub.config import atomic_write_text, load_manifest, save_manifest
 
@@ -150,6 +154,10 @@ def add_mcp_server(
     args: list[str] | None = None,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
+    env_vars: list[str] | None = None,
+    headers: dict[str, str] | None = None,
+    startup_timeout: float | None = None,
+    tool_timeout: float | None = None,
     agents: list[str] | None = None,
     enabled: bool = True,
 ) -> dict[str, Any]:
@@ -168,6 +176,8 @@ def add_mcp_server(
     }
     if url:
         entry["url"] = url.strip()
+        if headers:
+            entry["headers"] = dict(headers)
     else:
         entry["command"] = str(command).strip()
         entry["args"] = list(args or [])
@@ -175,6 +185,12 @@ def add_mcp_server(
             entry["cwd"] = cwd
         if env:
             entry["env"] = dict(env)
+        if env_vars:
+            entry["env_vars"] = [str(v) for v in env_vars]
+    if startup_timeout is not None:
+        entry["startup_timeout"] = float(startup_timeout)
+    if tool_timeout is not None:
+        entry["tool_timeout"] = float(tool_timeout)
 
     servers[name] = entry
     save_manifest(skills_root, manifest)
@@ -266,6 +282,11 @@ def sync_mcp_all(skills_root: Path, dry_run: bool = False) -> dict[str, Any]:
             )
 
         elif fmt == "toml":
+            if tomllib is None:
+                report["clients"].append(
+                    {"client": c_name, "path": str(cfg_path), "action": "error_python_too_old", "error": "TOML sync requires Python 3.11+ (tomllib)"}
+                )
+                continue
             # Parse unmanaged part of TOML first to avoid duplicate table keys
             unmanaged_text = TOML_BLOCK_RE.sub("", old_text)
             try:

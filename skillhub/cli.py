@@ -275,6 +275,12 @@ def _cmd_mcp_add(args: argparse.Namespace) -> int:
             raise ValueError(f"--env 参数格式应为 KEY=VALUE，收到: {item!r}")
         k, v = item.split("=", 1)
         env_map[k] = v
+    header_map: dict[str, str] = {}
+    for item in args.header or []:
+        if ":" not in item:
+            raise ValueError(f"--header 参数格式应为 Key:Value，收到: {item!r}")
+        k, v = item.split(":", 1)
+        header_map[k.strip()] = v.strip()
     agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else ["all"]
     entry = add_mcp_server(
         skills_root=root,
@@ -284,6 +290,10 @@ def _cmd_mcp_add(args: argparse.Namespace) -> int:
         args=args.arg or [],
         cwd=args.cwd,
         env=env_map or None,
+        env_vars=args.env_var or None,
+        headers=header_map or None,
+        startup_timeout=args.startup_timeout,
+        tool_timeout=args.tool_timeout,
         agents=agents,
         enabled=not args.disabled,
     )
@@ -438,6 +448,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--arg", action="append", help="传递给 --command 的参数（可重复）")
     sp.add_argument("--cwd", help="本地 stdio MCP 工作目录")
     sp.add_argument("--env", action="append", help="环境变量 KEY=VALUE（可重复）")
+    sp.add_argument("--env-var", action="append", help="记录需从宿主环境透传的环境变量名（可重复）")
+    sp.add_argument("--header", action="append", help="远程 HTTP 请求头 Key:Value（可重复）")
+    sp.add_argument("--startup-timeout", type=float, help="上游启动/握手超时秒数（默认 30）")
+    sp.add_argument("--tool-timeout", type=float, help="上游工具调用超时秒数（默认 60）")
     sp.add_argument("--agents", default="all", help="生效客户端列表，逗号分隔，默认 all")
     sp.add_argument("--disabled", action="store_true", help="登记为禁用状态")
     sp.set_defaults(func=_cmd_mcp_add)
