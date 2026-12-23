@@ -157,23 +157,112 @@ def set_skills_enabled(
     }
 
 
+def _compute_index_diff(
+    records: list[Any],
+    indexed: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare scanned disk records against currently indexed SQLite rows."""
+    by_disk = {r.name: r for r in records}
+    by_db = {i["name"]: i for i in indexed}
+
+    added = sorted(name for name in by_disk if name not in by_db)
+    removed = sorted(name for name in by_db if name not in by_disk)
+    modified: list[dict[str, Any]] = []
+    unchanged = 0
+
+    for name in sorted(set(by_disk.keys()) & set(by_db.keys())):
+        rec = by_disk[name]
+        row = by_db[name]
+        changes: list[str] = []
+        if rec.content_hash != row.get("content_hash", ""):
+            changes.append("content")
+        if bool(rec.enabled) != bool(row.get("enabled", True)):
+            changes.append("enabled")
+        if rec.status != row.get("status", "ok"):
+            changes.append("status")
+        if rec.tier != row.get("tier", "routed"):
+            changes.append("tier")
+        if rec.category != row.get("category", "general"):
+            changes.append("category")
+        if list(rec.tags) != list(row.get("tags") or []):
+            changes.append("tags")
+        if rec.description != row.get("description", ""):
+            changes.append("description")
+        if changes:
+            modified.append({"name": name, "fields": changes})
+        else:
+            unchanged += 1
+
+    return {
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "unchanged_count": unchanged,
+        "has_changes": bool(added or removed or modified),
+    }
+
+
+def preview_scan_diff(skills_root: Path) -> dict[str, Any]:
+    """Preview what `skillhub scan` would add, remove, or modify without writing to SQLite."""
+    manifest = load_manifest(skills_root)
+    records = scan_all_skills(skills_root, manifest)
+    conn = open_db(skills_root)
+    try:
+        indexed = list_indexed_skills(conn, include_disabled=True)
+    finally:
+        conn.close()
+
+    diff = _compute_index_diff(records, indexed)
+    status_issues = [
+        {"name": r.name, "status": r.status, "path": r.path}
+        for r in records
+        if r.status != "ok"
+    ]
+    return {
+        "dry_run": True,
+        "skills_root": str(skills_root),
+        "scanned_count": len(records),
+        "indexed_count": len(indexed),
+        **diff,
+        "status_issues": status_issues,
+    }
+
+
 def run_doctor(
     skills_root: Path,
     *,
     days: int = 30,
     recall_threshold: int = 3,
     check_mcp: bool = False,
+    fix: bool = False,
 ) -> dict[str, Any]:
-    """Run health diagnostics across skills, metadata, telemetry, and MCP gateway."""
+    """Run health diagnostics across skills, metadata, telemetry, and MCP gateway.
+
+    When `fix=True`, performs safe, non-destructive repairs only (rebuilding stale
+    SQLite index and optionally refreshing uncached MCP catalogs when `check_mcp=True`).
+    Never deletes user skill directories or edits manual instruction rules.
+    """
     manifest = load_manifest(skills_root)
     records = scan_all_skills(skills_root, manifest)
+    fix_actions: list[str] = []
 
     conn = open_db(skills_root)
     try:
         indexed = list_indexed_skills(conn, include_disabled=True)
+        index_diff = _compute_index_diff(records, indexed)
         if not indexed and records:
             rebuild_index(conn, records)
             indexed = list_indexed_skills(conn, include_disabled=True)
+            index_diff = _compute_index_diff(records, indexed)
+            if fix:
+                fix_actions.append(f"initialized_index ({len(records)} skills)")
+        elif fix and index_diff["has_changes"]:
+            rebuild_index(conn, records)
+            fix_actions.append(
+                "rebuilt_stale_index "
+                f"(+{len(index_diff['added'])} / ~{len(index_diff['modified'])} / -{len(index_diff['removed'])})"
+            )
+            index_diff = _compute_index_diff(records, list_indexed_skills(conn, include_disabled=True))
 
         stats = compute_stats(conn, days=days, unused_days=days)
         cached_mcp = count_cached_mcp_tools(conn)
@@ -233,6 +322,8 @@ def run_doctor(
             if allowed:
                 mcp_errors = srv.refresh_mcp_catalog(allowed, force=True)
                 cached_mcp = count_cached_mcp_tools(srv.conn)
+                if fix:
+                    fix_actions.append(f"refreshed_mcp_catalog ({len(allowed)} servers)")
         finally:
             srv.close()
 
@@ -251,11 +342,20 @@ def run_doctor(
             item["error"] = mcp_errors[name]
         mcp_summary.append(item)
 
+    manual_actions: list[str] = []
+    for issue in status_issues:
+        if issue["status"] == "broken_symlink":
+            manual_actions.append(f"rm {issue['path']}  # 移除失效软链 {issue['name']}")
+        elif issue["status"] == "missing":
+            manual_actions.append(f"skillhub remove {issue['name']}  # 清理缺失的外部技能登记")
+
     return {
         "skills_root": str(skills_root),
         "total_skills": len(records),
         "enabled_skills": len(records) - len(disabled_skills),
         "disabled_skills": disabled_skills,
+        "index_stale": index_diff["has_changes"],
+        "index_diff": index_diff,
         "status_issues": status_issues,
         "missing_tags": missing_tags,
         "missing_cjk_tags": missing_cjk_tags,
@@ -266,4 +366,7 @@ def run_doctor(
         "recall_threshold": recall_threshold,
         "mcp_checked_live": check_mcp,
         "mcp_servers": mcp_summary,
+        "fix_applied": fix,
+        "fix_actions": fix_actions,
+        "manual_actions_required": manual_actions,
     }

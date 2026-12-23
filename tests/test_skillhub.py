@@ -623,6 +623,197 @@ class SkillHubTestCase(unittest.TestCase):
         cli_report = json.loads(proc.stdout)
         self.assertEqual(cli_report["disabled_skills"], ["taptap-app-edit"])
 
+    def test_git_install_update_and_rollback_e2e(self) -> None:
+        from skillhub.lifecycle import check_updates, rollback_skill, update_skills
+
+        bare_repo = Path(self._tmp.name) / "remote-skill.git"
+        work_repo = Path(self._tmp.name) / "work-skill"
+        subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare_repo), str(work_repo)], check=True, capture_output=True)
+        git_env = {
+            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@local",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@local",
+        }
+        (work_repo / "SKILL.md").write_text(
+            "---\nname: git-demo\nversion: 1.0.0\ndescription: v1 skill\n---\n# Demo\nVersion 1 body.\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(work_repo), "add", "SKILL.md"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "v1"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD"], check=True, capture_output=True, env=git_env)
+        v1_sha = subprocess.check_output(["git", "-C", str(work_repo), "rev-parse", "HEAD"], text=True).strip()
+
+        # 1. Install from local bare git repo via file:// URL
+        entry = install_skill(self.root, bare_repo.as_uri(), name="git-demo")
+        self.assertEqual(entry["source_type"], "git")
+        self.assertEqual(entry["commit"], v1_sha)
+        self.assertIn("Version 1 body.", (self.root / "git-demo" / "SKILL.md").read_text(encoding="utf-8"))
+
+        # 2. Push v2 to bare repo and verify check_updates detects it
+        (work_repo / "SKILL.md").write_text(
+            "---\nname: git-demo\nversion: 2.0.0\ndescription: v2 skill\n---\n# Demo\nVersion 2 body.\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(work_repo), "add", "SKILL.md"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "v2"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD"], check=True, capture_output=True, env=git_env)
+        v2_sha = subprocess.check_output(["git", "-C", str(work_repo), "rev-parse", "HEAD"], text=True).strip()
+
+        chk = check_updates(self.root, name="git-demo")
+        self.assertEqual(len(chk), 1)
+        self.assertEqual(chk[0]["status"], "update_available")
+
+        # 3. Update to v2
+        upd = update_skills(self.root, name="git-demo")
+        self.assertTrue(upd[0]["changed"])
+        self.assertEqual(upd[0]["new_commit"], v2_sha[:10])
+        self.assertIn("Version 2 body.", (self.root / "git-demo" / "SKILL.md").read_text(encoding="utf-8"))
+
+        # 4. Rollback to v1
+        rb = rollback_skill(self.root, "git-demo")
+        self.assertEqual(rb["rolled_back_to"], v1_sha[:10])
+        self.assertIn("Version 1 body.", (self.root / "git-demo" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_stdio_mcp_env_isolation_and_pass_env(self) -> None:
+        from skillhub.mcp_gateway import _build_subprocess_env
+
+        fake_host = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/fakehome",
+            "LC_ALL": "en_US.UTF-8",
+            "XDG_CONFIG_HOME": "/tmp/xdg",
+            "SUPER_SECRET_API_KEY": "sk-do-not-leak",
+            "ALLOWED_TOKEN": "tok-123",
+            "LEGACY_TOKEN": "tok-456",
+        }
+
+        # Default: safe whitelist only, secrets stripped
+        env_default = _build_subprocess_env({}, base_env=fake_host)
+        self.assertEqual(env_default["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env_default["LC_ALL"], "en_US.UTF-8")
+        self.assertEqual(env_default["XDG_CONFIG_HOME"], "/tmp/xdg")
+        self.assertNotIn("SUPER_SECRET_API_KEY", env_default)
+        self.assertNotIn("ALLOWED_TOKEN", env_default)
+
+        # Explicit env_vars / pass_env + static env overlay
+        env_scoped = _build_subprocess_env(
+            {"env_vars": ["ALLOWED_TOKEN"], "pass_env": ["LEGACY_TOKEN"], "env": {"CUSTOM": "val"}},
+            base_env=fake_host,
+        )
+        self.assertEqual(env_scoped["ALLOWED_TOKEN"], "tok-123")
+        self.assertEqual(env_scoped["LEGACY_TOKEN"], "tok-456")
+        self.assertEqual(env_scoped["CUSTOM"], "val")
+        self.assertNotIn("SUPER_SECRET_API_KEY", env_scoped)
+
+        # Explicit opt-in inherit_env
+        env_full = _build_subprocess_env({"inherit_env": True}, base_env=fake_host)
+        self.assertEqual(env_full["SUPER_SECRET_API_KEY"], "sk-do-not-leak")
+
+    def test_stdio_mcp_timeout_and_process_reap(self) -> None:
+        import sys
+        from skillhub.mcp_gateway import StdioMCPClient
+
+        # 1. Hung process triggers TimeoutError and gets reaped cleanly
+        hung = StdioMCPClient(
+            "hung-srv",
+            {
+                "command": sys.executable,
+                "args": ["-c", "import time; time.sleep(30)"],
+                "startup_timeout": 0.3,
+            },
+        )
+        try:
+            with self.assertRaises(TimeoutError):
+                hung.list_tools(timeout=0.3)
+            self.assertIsNone(hung.proc)
+        finally:
+            hung.close()
+
+        # 2. Immediate crash raises RuntimeError and cleans up
+        crash = StdioMCPClient(
+            "crash-srv",
+            {
+                "command": sys.executable,
+                "args": ["-c", "import sys; sys.exit(1)"],
+                "startup_timeout": 2.0,
+            },
+        )
+        try:
+            with self.assertRaises(RuntimeError):
+                crash.list_tools(timeout=2.0)
+            self.assertIsNone(crash.proc)
+        finally:
+            crash.close()
+
+    def test_sync_edge_cases_and_corrupted_markers(self) -> None:
+        missing_file = Path(self._tmp.name) / "nested" / "MISSING.md"
+        empty_file = Path(self._tmp.name) / "EMPTY.md"
+        empty_file.write_text("", encoding="utf-8")
+        broken_marker_file = Path(self._tmp.name) / "BROKEN.md"
+        broken_marker_file.write_text(f"# Custom\n\n{BEGIN_MARKER}\norphan line\n", encoding="utf-8")
+
+        manifest = load_manifest(self.root)
+        manifest["agents"] = [
+            {"name": "a0", "instruction_file": str(missing_file), "skills_dir": None, "sync_pinned_symlinks": False},
+            {"name": "a1", "instruction_file": str(empty_file), "skills_dir": None, "sync_pinned_symlinks": False},
+            {"name": "a2", "instruction_file": str(broken_marker_file), "skills_dir": None, "sync_pinned_symlinks": False},
+        ]
+        records = scan_all_skills(self.root, manifest)
+
+        res1 = sync_all(self.root, manifest, records, dry_run=False)
+        self.assertEqual([x["action"] for x in res1["instructions"]], ["skipped_missing", "updated", "updated"])
+        self.assertFalse(missing_file.exists())
+        self.assertIn(BEGIN_MARKER, empty_file.read_text(encoding="utf-8"))
+        self.assertIn(END_MARKER, broken_marker_file.read_text(encoding="utf-8"))
+
+        # Second sync must be strictly idempotent
+        res2 = sync_all(self.root, manifest, records, dry_run=False)
+        self.assertEqual([x["action"] for x in res2["instructions"]], ["skipped_missing", "unchanged", "unchanged"])
+
+    def test_scan_dry_run_and_doctor_fix(self) -> None:
+        from skillhub.doctor import preview_scan_diff, run_doctor
+
+        # Initial index of 3 skills
+        manifest = load_manifest(self.root)
+        conn = open_db(self.root)
+        try:
+            rebuild_index(conn, scan_all_skills(self.root, manifest))
+        finally:
+            conn.close()
+
+        # Add a new skill, modify one, and add a broken symlink on disk without reindexing
+        self._make_skill("new-skill", "---\nname: new-skill\ndescription: brand new\n---\nBody\n")
+        (self.root / "impeccable" / "SKILL.md").write_text(
+            "---\nname: impeccable\ndescription: Updated UI polish\n---\nNew body\n",
+            encoding="utf-8",
+        )
+        broken = self.root / "stale-link"
+        broken.symlink_to(self.root / "missing-target")
+
+        # scan --dry-run reports diff without modifying DB
+        diff = preview_scan_diff(self.root)
+        self.assertTrue(diff["has_changes"])
+        self.assertIn("new-skill", diff["added"])
+        self.assertIn("stale-link", diff["added"])
+        self.assertTrue(any(m["name"] == "impeccable" for m in diff["modified"]))
+
+        # Verify DB was NOT modified by dry-run
+        conn2 = open_db(self.root)
+        try:
+            self.assertEqual(conn2.execute("SELECT COUNT(*) FROM skills").fetchone()[0], 3)
+        finally:
+            conn2.close()
+
+        # doctor --fix safely rebuilds stale index without deleting broken symlink
+        rep = run_doctor(self.root, fix=True)
+        self.assertFalse(rep["index_stale"])
+        self.assertTrue(any("rebuilt_stale_index" in a for a in rep["fix_actions"]))
+        self.assertTrue(broken.is_symlink())
+        self.assertTrue(any("stale-link" in cmd for cmd in rep["manual_actions_required"]))
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],

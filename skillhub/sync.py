@@ -29,9 +29,14 @@ def render_managed_block(manifest: dict[str, Any], skill_count: int) -> str:
 
 
 def apply_marker_block(existing_text: str, managed_block: str) -> str:
-    """Replace existing managed block or append one cleanly if absent."""
+    """Replace existing managed block (repairing an unclosed BEGIN marker) or append cleanly."""
     if MARKER_BLOCK_RE.search(existing_text):
         return MARKER_BLOCK_RE.sub(lambda _: managed_block, existing_text, count=1)
+    orphan_idx = existing_text.find(BEGIN_MARKER)
+    if orphan_idx != -1:
+        prefix = existing_text[:orphan_idx].rstrip("\n")
+        sep = "\n\n" if prefix else ""
+        return f"{prefix}{sep}{managed_block}\n"
     sep = "\n\n" if existing_text and not existing_text.endswith("\n\n") else ("\n" if existing_text and not existing_text.endswith("\n") else "")
     return f"{existing_text}{sep}{managed_block}\n"
 

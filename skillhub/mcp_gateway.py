@@ -14,6 +14,70 @@ from typing import Any
 
 PROTOCOL_VERSION = "2024-11-05"
 
+SAFE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "PWD",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    }
+)
+SAFE_ENV_PREFIXES: tuple[str, ...] = ("LC_", "XDG_")
+
+
+def _build_subprocess_env(
+    cfg: dict[str, Any],
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a minimal safe environment for stdio MCP child processes.
+
+    By default only copies safe OS/locale/proxy/cert variables, then explicitly
+    forwards variables listed in `env_vars`/`pass_env` and overlays `env`.
+    Set `inherit_env: true` on a server config to opt back into full inheritance.
+    """
+    source = os.environ if base_env is None else base_env
+    if bool(cfg.get("inherit_env", False)):
+        env = dict(source)
+    else:
+        env = {
+            k: v
+            for k, v in source.items()
+            if k in SAFE_ENV_KEYS or k.startswith(SAFE_ENV_PREFIXES)
+        }
+
+    passthrough: list[Any] = []
+    if isinstance(cfg.get("env_vars"), list):
+        passthrough.extend(cfg["env_vars"])
+    if isinstance(cfg.get("pass_env"), list):
+        passthrough.extend(cfg["pass_env"])
+    for raw_key in passthrough:
+        key = str(raw_key).strip()
+        if key and key in source:
+            env[key] = source[key]
+
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    return env
+
 
 def _parse_sse_jsonrpc(raw_body: str, expected_id: int | None = None) -> dict[str, Any]:
     """Parse JSON-RPC payload from a Streamable HTTP text/event-stream response."""
@@ -77,9 +141,7 @@ class StdioMCPClient:
             raise ValueError(f"stdio MCP {self.name} 缺少 command")
         args = [str(a) for a in self.cfg.get("args", [])]
         cwd = str(Path(str(self.cfg["cwd"])).expanduser()) if self.cfg.get("cwd") else None
-        env = dict(os.environ)
-        for k, v in (self.cfg.get("env") or {}).items():
-            env[str(k)] = str(v)
+        env = _build_subprocess_env(self.cfg)
 
         self.proc = subprocess.Popen(
             [command, *args],

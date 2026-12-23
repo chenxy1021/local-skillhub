@@ -18,7 +18,7 @@ from skillhub.db import (
     open_db,
     rebuild_index,
 )
-from skillhub.doctor import run_doctor, set_skills_enabled, update_skill_tags
+from skillhub.doctor import preview_scan_diff, run_doctor, set_skills_enabled, update_skill_tags
 from skillhub.lifecycle import check_updates, install_skill, remove_skill, rollback_skill, update_skills
 from skillhub.mcp_server import SkillHubMCPServer, run_stdio_server
 from skillhub.mcp_sync import add_mcp_server, remove_mcp_server, sync_mcp_all
@@ -53,6 +53,26 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     root = resolve_skills_root(args.root)
+    if args.dry_run:
+        diff = preview_scan_diff(root)
+        if args.json:
+            print(json.dumps(diff, ensure_ascii=False, indent=2))
+            return 0
+        print(f"[DRY-RUN] 事实源: {root}")
+        print(
+            f"磁盘扫描: {diff['scanned_count']} | 当前索引: {diff['indexed_count']} "
+            f"| 新增: {len(diff['added'])} | 变更: {len(diff['modified'])} | 移除: {len(diff['removed'])}"
+        )
+        if diff["added"]:
+            print("  + 新增: " + ", ".join(diff["added"][:20]) + (" ..." if len(diff["added"]) > 20 else ""))
+        if diff["modified"]:
+            for m in diff["modified"][:20]:
+                print(f"  ~ 变更: {m['name']} ({', '.join(m['fields'])})")
+        if diff["removed"]:
+            print("  - 移除: " + ", ".join(diff["removed"][:20]) + (" ..." if len(diff["removed"]) > 20 else ""))
+        if not diff["has_changes"]:
+            print("  索引与磁盘一致，无需写入。")
+        return 0
     _, records = _reindex(root)
     if args.json:
         print(json.dumps([r.__dict__ for r in records], ensure_ascii=False, indent=2))
@@ -322,6 +342,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         days=args.days,
         recall_threshold=args.recall_threshold,
         check_mcp=args.check_mcp,
+        fix=args.fix,
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -331,6 +352,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"技能总数: {report['total_skills']} | 启用: {report['enabled_skills']} "
         f"| 禁用: {len(report['disabled_skills'])} | 近 {report['window_days']} 天零加载(启用): {report['unused_enabled_count']}"
     )
+    if report.get("fix_actions"):
+        print("已自动修复:")
+        for act in report["fix_actions"]:
+            print(f"  + {act}")
+    if report.get("index_stale"):
+        d = report["index_diff"]
+        print(
+            f"索引滞后: +{len(d['added'])} / ~{len(d['modified'])} / -{len(d['removed'])} "
+            "(运行 `skillhub doctor --fix` 或 `skillhub scan` 刷新)"
+        )
     if report["status_issues"]:
         print(f"异常状态 ({len(report['status_issues'])} 个):")
         for item in report["status_issues"][:20]:
@@ -356,6 +387,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             st = "enabled" if srv["enabled"] else "disabled"
             extra = f" [ERROR: {srv['error']}]" if srv.get("error") else (" [需 mcp-refresh]" if srv["needs_refresh"] else "")
             print(f"  - {srv['name']} ({srv['transport']}/{st}): {srv['cached_tools']} 个缓存工具{extra}")
+    if report.get("manual_actions_required"):
+        print("建议手工处理的异常项（不会自动删除文件）:")
+        for cmd in report["manual_actions_required"][:10]:
+            print(f"  $ {cmd}")
     return 0
 
 
@@ -490,6 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_init)
 
     sp = sub.add_parser("scan", help="扫描事实源与外部技能并重建索引")
+    sp.add_argument("--dry-run", action="store_true", help="仅预览索引变更，不写入 SQLite")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_scan)
 
@@ -555,6 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=30)
     sp.add_argument("--recall-threshold", type=int, default=3)
     sp.add_argument("--check-mcp", action="store_true", help="实时握手检测所有已启用的上游 MCP 服务")
+    sp.add_argument("--fix", action="store_true", help="执行安全自动修复（重建滞后索引，配合 --check-mcp 刷新缓存）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_doctor)
 
