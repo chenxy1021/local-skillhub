@@ -414,6 +414,215 @@ class SkillHubTestCase(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_tag_command_updates_manifest_and_search(self) -> None:
+        from skillhub.doctor import update_skill_tags
+
+        res = update_skill_tags(
+            self.root,
+            "impeccable",
+            category="design",
+            tags=["ui", "界面设计"],
+            add_tags=["视觉打磨", "UI"],
+        )
+        self.assertEqual(res["category"], "design")
+        self.assertEqual(res["tags"], ["ui", "界面设计", "视觉打磨"])
+
+        res2 = update_skill_tags(self.root, "impeccable", remove_tags=["UI"])
+        self.assertEqual(res2["tags"], ["界面设计", "视觉打磨"])
+
+        # CLI tag subcommand updates manifest and reindexes immediately
+        proc = subprocess.run(
+            [
+                "python3",
+                "-m",
+                "skillhub",
+                "--root",
+                str(self.root),
+                "tag",
+                "impeccable",
+                "--add-tags",
+                "前端审计",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertIn("前端审计", data["tags"])
+
+        conn = open_db(self.root)
+        try:
+            hits = search_skills(conn, "前端审计", limit=3)
+            self.assertGreaterEqual(len(hits), 1)
+            self.assertEqual(hits[0]["name"], "impeccable")
+        finally:
+            conn.close()
+
+        res3 = update_skill_tags(self.root, "impeccable", clear_tags=True)
+        self.assertEqual(res3["tags"], [])
+
+    def test_soft_disable_enable_glob_and_schema_migration(self) -> None:
+        import sqlite3
+        from skillhub.db import get_indexed_skill, list_indexed_skills
+        from skillhub.doctor import set_skills_enabled
+
+        # 1. Simulate legacy DB without `enabled` column and verify auto-migration
+        db_path = self.root / ".skillhub.db"
+        raw_conn = sqlite3.connect(str(db_path))
+        try:
+            raw_conn.execute(
+                """
+                CREATE TABLE skills (
+                    name TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    skill_md_path TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    version TEXT DEFAULT '',
+                    tier TEXT DEFAULT 'on_demand',
+                    category TEXT DEFAULT 'general',
+                    tags TEXT DEFAULT '[]',
+                    agents TEXT DEFAULT '["all"]',
+                    source_type TEXT DEFAULT 'local',
+                    status TEXT DEFAULT 'ok',
+                    content_hash TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT ''
+                )
+                """
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        conn = open_db(self.root)
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(skills)").fetchall()}
+            self.assertIn("enabled", cols)
+        finally:
+            conn.close()
+
+        # 2. Disable via glob pattern
+        res_dis = set_skills_enabled(self.root, ["taptap-*", "nonexistent-*"], enabled=False)
+        self.assertEqual(res_dis["matched"], ["taptap-app-edit"])
+        self.assertEqual(res_dis["unmatched_patterns"], ["nonexistent-*"])
+
+        manifest = load_manifest(self.root)
+        records = scan_all_skills(self.root, manifest)
+        conn = open_db(self.root)
+        try:
+            rebuild_index(conn, records)
+
+            # Hidden from default list & search
+            active_names = [s["name"] for s in list_indexed_skills(conn)]
+            self.assertNotIn("taptap-app-edit", active_names)
+            hits = search_skills(conn, "TapTap 发版 提审", limit=5)
+            self.assertNotIn("taptap-app-edit", [h["name"] for h in hits])
+
+            # Visible with include_disabled=True
+            all_names = [s["name"] for s in list_indexed_skills(conn, include_disabled=True)]
+            self.assertIn("taptap-app-edit", all_names)
+            hits_all = search_skills(conn, "TapTap 发版 提审", limit=5, include_disabled=True)
+            self.assertEqual(hits_all[0]["name"], "taptap-app-edit")
+            self.assertFalse(hits_all[0]["enabled"])
+
+            # Direct exact lookup still succeeds so explicit load_skill works
+            direct = get_indexed_skill(conn, "taptap-app-edit")
+            self.assertIsNotNone(direct)
+            self.assertFalse(direct["enabled"])
+        finally:
+            conn.close()
+
+        # 3. Re-enable and verify restored
+        res_en = set_skills_enabled(self.root, ["taptap-app-edit"], enabled=True)
+        self.assertEqual(res_en["matched"], ["taptap-app-edit"])
+        manifest2 = load_manifest(self.root)
+        records2 = scan_all_skills(self.root, manifest2)
+        conn2 = open_db(self.root)
+        try:
+            rebuild_index(conn2, records2)
+            hits2 = search_skills(conn2, "TapTap 发版 提审", limit=5)
+            self.assertEqual(hits2[0]["name"], "taptap-app-edit")
+        finally:
+            conn2.close()
+
+    def test_adaptive_telemetry_ranking(self) -> None:
+        from skillhub.db import log_telemetry
+
+        self._make_skill(
+            "alpha-tool",
+            '---\nname: alpha-tool\ndescription: "Generic workflow helper for deployment pipeline"\n---\n# Alpha\nDeployment helper.\n',
+        )
+        self._make_skill(
+            "beta-tool",
+            '---\nname: beta-tool\ndescription: "Generic workflow helper for deployment pipeline"\n---\n# Beta\nDeployment helper.\n',
+        )
+
+        manifest = load_manifest(self.root)
+        records = scan_all_skills(self.root, manifest)
+        conn = open_db(self.root)
+        try:
+            rebuild_index(conn, records)
+
+            # beta-tool loaded 3 times; alpha-tool recalled 8 times with 0 loads
+            for _ in range(3):
+                log_telemetry(conn, event_type="load", agent="claude", skill_name="beta-tool")
+            for _ in range(8):
+                log_telemetry(conn, event_type="search", agent="claude", query="deployment", candidates=["alpha-tool"])
+
+            hits_adaptive = search_skills(conn, "deployment pipeline", limit=5, use_telemetry=True)
+            scores_adaptive = {h["name"]: h["score"] for h in hits_adaptive}
+            self.assertEqual(hits_adaptive[0]["name"], "beta-tool")
+            self.assertGreater(scores_adaptive["beta-tool"], scores_adaptive["alpha-tool"])
+
+            hits_plain = search_skills(conn, "deployment pipeline", limit=5, use_telemetry=False)
+            scores_plain = {h["name"]: h["score"] for h in hits_plain}
+            self.assertAlmostEqual(scores_plain["beta-tool"], scores_plain["alpha-tool"], places=4)
+        finally:
+            conn.close()
+
+    def test_doctor_diagnostics_and_cli(self) -> None:
+        from skillhub.db import log_telemetry
+        from skillhub.doctor import run_doctor, set_skills_enabled, update_skill_tags
+        from skillhub.mcp_sync import add_mcp_server
+
+        # Give impeccable English-only tags, disable taptap-app-edit, leave ffmpeg-skill untagged
+        update_skill_tags(self.root, "impeccable", category="design", tags=["ui", "css"])
+        set_skills_enabled(self.root, ["taptap-app-edit"], enabled=False)
+        add_mcp_server(self.root, "uncached-mcp", command="echo", args=["hi"])
+
+        # Broken symlink
+        (self.root / "broken-link").symlink_to(self.root / "does-not-exist")
+
+        manifest = load_manifest(self.root)
+        records = scan_all_skills(self.root, manifest)
+        conn = open_db(self.root)
+        try:
+            rebuild_index(conn, records)
+            for _ in range(4):
+                log_telemetry(conn, event_type="search", agent="claude", query="video", candidates=["ffmpeg-skill"])
+        finally:
+            conn.close()
+
+        report = run_doctor(self.root, days=30, recall_threshold=3, check_mcp=False)
+        self.assertEqual(report["disabled_skills"], ["taptap-app-edit"])
+        self.assertIn("ffmpeg-skill", report["missing_tags"])
+        self.assertIn("impeccable", report["missing_cjk_tags"])
+        self.assertTrue(any(i["name"] == "broken-link" and i["status"] == "broken_symlink" for i in report["status_issues"]))
+        self.assertTrue(any(n["name"] == "ffmpeg-skill" and n["recalled"] == 4 for n in report["noisy_skills"]))
+        self.assertTrue(any(m["name"] == "uncached-mcp" and m["needs_refresh"] for m in report["mcp_servers"]))
+
+        proc = subprocess.run(
+            ["python3", "-m", "skillhub", "--root", str(self.root), "doctor", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_report = json.loads(proc.stdout)
+        self.assertEqual(cli_report["disabled_skills"], ["taptap-app-edit"])
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],

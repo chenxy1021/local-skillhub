@@ -18,6 +18,7 @@ from skillhub.db import (
     open_db,
     rebuild_index,
 )
+from skillhub.doctor import run_doctor, set_skills_enabled, update_skill_tags
 from skillhub.lifecycle import check_updates, install_skill, remove_skill, rollback_skill, update_skills
 from skillhub.mcp_server import SkillHubMCPServer, run_stdio_server
 from skillhub.mcp_sync import add_mcp_server, remove_mcp_server, sync_mcp_all
@@ -69,7 +70,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
     root = resolve_skills_root(args.root)
     conn = open_db(root)
     try:
-        items = list_indexed_skills(conn, tier=args.tier, agent=args.agent, category=args.category)
+        items = list_indexed_skills(
+            conn,
+            tier=args.tier,
+            agent=args.agent,
+            category=args.category,
+            include_disabled=args.include_disabled,
+        )
     finally:
         conn.close()
     if args.json:
@@ -82,7 +89,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
         desc = (i["description"] or "—").replace("\n", " ")
         if len(desc) > 72:
             desc = desc[:69] + "..."
-        print(f"{i['name']:<28} {i['tier']:<7} {i['status']:<18} {desc}")
+        state = i["status"] if i.get("enabled", True) else "disabled"
+        print(f"{i['name']:<28} {i['tier']:<7} {state:<18} {desc}")
     return 0
 
 
@@ -90,7 +98,13 @@ def _cmd_search(args: argparse.Namespace) -> int:
     root = resolve_skills_root(args.root)
     conn = open_db(root)
     try:
-        hits = search_skills(conn, query=args.query, agent=args.agent, limit=args.limit)
+        hits = search_skills(
+            conn,
+            query=args.query,
+            agent=args.agent,
+            limit=args.limit,
+            include_disabled=args.include_disabled,
+        )
     finally:
         conn.close()
     if args.json:
@@ -103,7 +117,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
         desc = (h["description"] or "—").replace("\n", " ")
         if len(desc) > 80:
             desc = desc[:77] + "..."
-        print(f"{idx}. {h['name']} (score={h['score']}) — {desc}")
+        disabled_tag = " [disabled]" if not h.get("enabled", True) else ""
+        print(f"{idx}. {h['name']}{disabled_tag} (score={h['score']}) — {desc}")
     return 0
 
 
@@ -241,6 +256,106 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     print(f"近 {stats['unused_window_days']} 天零加载 ({len(stats['unused_skills'])} 个):")
     if stats["unused_skills"]:
         print("  " + ", ".join(stats["unused_skills"]))
+    return 0
+
+
+def _parse_csv_tags(raw_values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in raw_values or []:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
+def _cmd_tag(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    tags = _parse_csv_tags(args.tags) if args.tags is not None else None
+    add_tags = _parse_csv_tags(args.add_tags) if args.add_tags else None
+    remove_tags = _parse_csv_tags(args.remove_tags) if args.remove_tags else None
+    res = update_skill_tags(
+        root,
+        args.name,
+        category=args.category,
+        tags=tags,
+        add_tags=add_tags,
+        remove_tags=remove_tags,
+        clear_tags=args.clear_tags,
+    )
+    _reindex(root)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    print(f"已更新 {res['name']}: category={res['category']}, tags={res['tags']}")
+    return 0
+
+
+def _cmd_set_enabled(args: argparse.Namespace, *, enabled: bool) -> int:
+    root = resolve_skills_root(args.root)
+    res = set_skills_enabled(root, args.patterns, enabled=enabled)
+    if res["matched"]:
+        _reindex(root)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["matched"] else 1
+    verb = "已启用" if enabled else "已禁用"
+    if res["matched"]:
+        print(f"{verb} {len(res['matched'])} 个技能: {', '.join(res['matched'][:20])}" + (" ..." if len(res["matched"]) > 20 else ""))
+    if res["unmatched_patterns"]:
+        print(f"未匹配模式: {', '.join(res['unmatched_patterns'])}", file=sys.stderr)
+    return 0 if res["matched"] else 1
+
+
+def _cmd_disable(args: argparse.Namespace) -> int:
+    return _cmd_set_enabled(args, enabled=False)
+
+
+def _cmd_enable(args: argparse.Namespace) -> int:
+    return _cmd_set_enabled(args, enabled=True)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    root = resolve_skills_root(args.root)
+    report = run_doctor(
+        root,
+        days=args.days,
+        recall_threshold=args.recall_threshold,
+        check_mcp=args.check_mcp,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(f"事实源: {report['skills_root']}")
+    print(
+        f"技能总数: {report['total_skills']} | 启用: {report['enabled_skills']} "
+        f"| 禁用: {len(report['disabled_skills'])} | 近 {report['window_days']} 天零加载(启用): {report['unused_enabled_count']}"
+    )
+    if report["status_issues"]:
+        print(f"异常状态 ({len(report['status_issues'])} 个):")
+        for item in report["status_issues"][:20]:
+            print(f"  - {item['name']} [{item['status']}] ({item['path']})")
+    if report["missing_tags"]:
+        sample = ", ".join(report["missing_tags"][:15])
+        more = f" ... 等共 {len(report['missing_tags'])} 个" if len(report["missing_tags"]) > 15 else ""
+        print(f"缺少 tags ({len(report['missing_tags'])} 个): {sample}{more}")
+    if report["missing_cjk_tags"]:
+        sample = ", ".join(report["missing_cjk_tags"][:15])
+        more = f" ... 等共 {len(report['missing_cjk_tags'])} 个" if len(report["missing_cjk_tags"]) > 15 else ""
+        print(f"缺少中文 tags ({len(report['missing_cjk_tags'])} 个): {sample}{more}")
+    if report["missing_category"]:
+        print(f"缺少 category ({len(report['missing_category'])} 个)")
+    if report["noisy_skills"]:
+        print(f"高召回零加载噪声 (召回 >= {report['recall_threshold']} 次):")
+        for item in report["noisy_skills"][:15]:
+            print(f"  - {item['name']}: 召回 {item['recalled']} 次 / 加载 0 次")
+    if report["mcp_servers"]:
+        mode = "实时握手" if report["mcp_checked_live"] else "缓存状态"
+        print(f"上游 MCP 网关 ({mode}):")
+        for srv in report["mcp_servers"]:
+            st = "enabled" if srv["enabled"] else "disabled"
+            extra = f" [ERROR: {srv['error']}]" if srv.get("error") else (" [需 mcp-refresh]" if srv["needs_refresh"] else "")
+            print(f"  - {srv['name']} ({srv['transport']}/{st}): {srv['cached_tools']} 个缓存工具{extra}")
     return 0
 
 
@@ -382,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tier", choices=["pinned", "routed"])
     sp.add_argument("--agent", default="all")
     sp.add_argument("--category")
+    sp.add_argument("--include-disabled", "--all", dest="include_disabled", action="store_true", help="包含已禁用技能")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_list)
 
@@ -389,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--agent", default="unknown")
     sp.add_argument("--limit", type=int, default=5)
+    sp.add_argument("--include-disabled", action="store_true", help="包含已禁用技能")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_search)
 
@@ -433,6 +550,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--unused-days", type=int, default=30)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_stats)
+
+    sp = sub.add_parser("doctor", help="巡检技能库健康状态、缺失标签、噪声召回与 MCP 网关")
+    sp.add_argument("--days", type=int, default=30)
+    sp.add_argument("--recall-threshold", type=int, default=3)
+    sp.add_argument("--check-mcp", action="store_true", help="实时握手检测所有已启用的上游 MCP 服务")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_doctor)
+
+    sp = sub.add_parser("tag", help="修改技能的 category 与 tags 并重建索引")
+    sp.add_argument("name")
+    sp.add_argument("--category", help="设置分类")
+    sp.add_argument("--tags", action="append", help="覆盖设置标签（逗号分隔，可重复）")
+    sp.add_argument("--add-tags", action="append", help="追加标签（逗号分隔，可重复）")
+    sp.add_argument("--remove-tags", action="append", help="移除标签（逗号分隔，可重复）")
+    sp.add_argument("--clear-tags", action="store_true", help="清空全部标签")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_tag)
+
+    sp = sub.add_parser("disable", help="软禁用技能（支持精确名或通配符，退出默认检索）")
+    sp.add_argument("patterns", nargs="+")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_disable)
+
+    sp = sub.add_parser("enable", help="重新启用已禁用的技能（支持精确名或通配符）")
+    sp.add_argument("patterns", nargs="+")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_enable)
 
     sp = sub.add_parser("mcp", help="启动 stdio MCP 服务端")
     sp.set_defaults(func=_cmd_mcp)

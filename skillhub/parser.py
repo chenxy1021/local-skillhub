@@ -32,6 +32,7 @@ class SkillRecord:
     is_symlink: bool = False
     symlink_target: str = ""
     status: str = "ok"
+    enabled: bool = True
 
 
 def _strip_quotes(val: str) -> str:
@@ -134,6 +135,27 @@ def load_skill_from_dir(
             link_target = ""
 
     try:
+        if is_link and not skill_dir.exists():
+            return SkillRecord(
+                name=name_fallback,
+                description=manifest_entry.get("description", ""),
+                path=str(skill_dir),
+                skill_md_path=str(skill_dir / "SKILL.md"),
+                version=str(manifest_entry.get("version", "")),
+                tier=str(manifest_entry.get("tier", "routed")),
+                category=str(manifest_entry.get("category", "general")),
+                tags=_as_list(manifest_entry.get("tags"), []),
+                agents=_as_list(manifest_entry.get("agents"), ["all"]),
+                source_type=str(manifest_entry.get("source_type", "symlink")),
+                source_url=str(manifest_entry.get("source_url", link_target)),
+                commit=str(manifest_entry.get("commit", "")),
+                content_hash="",
+                body_preview="",
+                is_symlink=True,
+                symlink_target=link_target,
+                status="broken_symlink",
+                enabled=bool(manifest_entry.get("enabled", True)),
+            )
         if not skill_dir.is_dir():
             return None
         skill_md = skill_dir / "SKILL.md"
@@ -162,6 +184,7 @@ def load_skill_from_dir(
             is_symlink=is_link,
             symlink_target=link_target,
             status="unreadable_symlink" if is_link else "permission_denied",
+            enabled=bool(manifest_entry.get("enabled", True)),
         )
     except OSError:
         return SkillRecord(
@@ -182,6 +205,7 @@ def load_skill_from_dir(
             is_symlink=is_link,
             symlink_target=link_target,
             status="broken_symlink" if is_link else "error",
+            enabled=bool(manifest_entry.get("enabled", True)),
         )
 
     skill_name = str(meta.get("name") or name_fallback).strip()
@@ -225,6 +249,7 @@ def load_skill_from_dir(
         is_symlink=is_link,
         symlink_target=link_target,
         status=status,
+        enabled=bool(manifest_entry.get("enabled", True)),
     )
 
 
@@ -267,6 +292,7 @@ def scan_all_skills(skills_root: Path, manifest: dict[str, Any]) -> list[SkillRe
                 source_type="external",
                 source_url=str(ext.get("path", "")),
                 status="missing",
+                enabled=bool(ext.get("enabled", True)),
             )
         if rec.name not in seen_names:
             records.append(rec)

@@ -81,6 +81,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             is_symlink INTEGER NOT NULL DEFAULT 0,
             symlink_target TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'ok',
+            enabled INTEGER NOT NULL DEFAULT 1,
             updated_at REAL NOT NULL
         );
 
@@ -125,6 +126,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
+    if "enabled" not in existing_cols:
+        conn.execute("ALTER TABLE skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
     conn.commit()
 
 
@@ -271,8 +275,8 @@ def rebuild_index(conn: sqlite3.Connection, records: list[SkillRecord]) -> int:
                 INSERT INTO skills (
                     name, description, path, skill_md_path, version, tier, category,
                     tags_json, agents_json, source_type, source_url, commit_sha,
-                    content_hash, body_preview, is_symlink, symlink_target, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content_hash, body_preview, is_symlink, symlink_target, status, enabled, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     r.name,
@@ -292,6 +296,7 @@ def rebuild_index(conn: sqlite3.Connection, records: list[SkillRecord]) -> int:
                     1 if r.is_symlink else 0,
                     r.symlink_target,
                     r.status,
+                    1 if r.enabled else 0,
                     now,
                 ),
             )
@@ -316,11 +321,14 @@ def list_indexed_skills(
     tier: str | None = None,
     agent: str | None = None,
     category: str | None = None,
+    include_disabled: bool = False,
 ) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT * FROM skills ORDER BY lower(name) ASC").fetchall()
     result: list[dict[str, Any]] = []
     for row in rows:
         item = _row_to_dict(row)
+        if not include_disabled and not item["enabled"]:
+            continue
         if tier and item["tier"] != tier:
             continue
         if category and item["category"].lower() != category.lower():
@@ -331,6 +339,38 @@ def list_indexed_skills(
                 continue
         result.append(item)
     return result
+
+
+def get_telemetry_weights(conn: sqlite3.Connection, days: int = 90) -> dict[str, tuple[int, int]]:
+    """Return {skill_name: (load_count, recall_count)} over the recent window."""
+    since = time.time() - days * 86400
+    loads: dict[str, int] = {}
+    for r in conn.execute(
+        """
+        SELECT skill_name, COUNT(*) AS cnt
+        FROM telemetry_events
+        WHERE event_type = 'load' AND ts >= ? AND skill_name != ''
+        GROUP BY skill_name
+        """,
+        (since,),
+    ).fetchall():
+        loads[r["skill_name"]] = int(r["cnt"])
+
+    recalls: dict[str, int] = {}
+    for r in conn.execute(
+        "SELECT candidates_json FROM telemetry_events WHERE event_type = 'search' AND ts >= ?",
+        (since,),
+    ).fetchall():
+        try:
+            cands = json.loads(r["candidates_json"] or "[]")
+        except json.JSONDecodeError:
+            cands = []
+        for c in cands:
+            if isinstance(c, str) and c:
+                recalls[c] = recalls.get(c, 0) + 1
+
+    all_names = set(loads.keys()) | set(recalls.keys())
+    return {name: (loads.get(name, 0), recalls.get(name, 0)) for name in all_names}
 
 
 def get_indexed_skill(conn: sqlite3.Connection, name: str) -> dict[str, Any] | None:
@@ -506,4 +546,5 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "is_symlink": bool(row["is_symlink"]),
         "symlink_target": row["symlink_target"],
         "status": row["status"],
+        "enabled": bool(row["enabled"]),
     }

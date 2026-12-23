@@ -1,12 +1,13 @@
-"""Hybrid skill search (FTS5 BM25 + CJK bigram + exact/token coverage scoring)."""
+"""Hybrid skill search (FTS5 BM25 + CJK bigram + exact/token coverage + adaptive telemetry)."""
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from typing import Any
 
-from skillhub.db import list_indexed_skills, tokenize_for_fts
+from skillhub.db import get_telemetry_weights, list_indexed_skills, tokenize_for_fts
 
 
 def _extract_query_terms(query: str) -> list[str]:
@@ -36,11 +37,13 @@ def search_skills(
     query: str,
     agent: str = "unknown",
     limit: int = 5,
+    include_disabled: bool = False,
+    use_telemetry: bool = True,
 ) -> list[dict[str, Any]]:
-    """Return top-K skills ranked by hybrid FTS5 BM25 + lexical/CJK coverage."""
+    """Return top-K skills ranked by hybrid FTS5 BM25 + lexical/CJK coverage + telemetry."""
     query = (query or "").strip()
     limit = max(1, min(int(limit or 5), 25))
-    all_candidates = list_indexed_skills(conn, agent=agent)
+    all_candidates = list_indexed_skills(conn, agent=agent, include_disabled=include_disabled)
     if not all_candidates:
         return []
     if not query:
@@ -52,6 +55,7 @@ def search_skills(
                 "category": s["category"],
                 "path": s["path"],
                 "status": s["status"],
+                "enabled": s.get("enabled", True),
                 "score": 1.0,
             }
             for s in all_candidates[:limit]
@@ -85,6 +89,8 @@ def search_skills(
                         fts_scores[r["name"]] = val / denom
         except sqlite3.OperationalError:
             fts_scores = {}
+
+    telemetry_weights = get_telemetry_weights(conn, days=90) if use_telemetry else {}
 
     q_lower = query.lower()
     # Prefer multi-char terms for coverage so single CJK chars don't dominate over bigrams
@@ -120,6 +126,13 @@ def search_skills(
             score += 0.6 * (hits_any / len(meaningful_terms))
 
         if score > 0.05:
+            # 5. Gentle adaptive telemetry adjustment (never overrides strong lexical matches)
+            if use_telemetry and name in telemetry_weights:
+                load_cnt, recall_cnt = telemetry_weights[name]
+                if load_cnt > 0:
+                    score += min(0.6, 0.2 * math.log1p(load_cnt))
+                elif recall_cnt >= 5:
+                    score = max(0.06, score - min(0.35, 0.05 * (recall_cnt - 4)))
             scored.append((round(score, 4), s))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["name"].lower()))
@@ -133,6 +146,7 @@ def search_skills(
                 "category": s["category"],
                 "path": s["path"],
                 "status": s["status"],
+                "enabled": s.get("enabled", True),
                 "score": score,
             }
         )
