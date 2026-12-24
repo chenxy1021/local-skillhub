@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from skillhub.context import infer_skill_scopes
+
 FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 KV_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 
@@ -33,6 +35,7 @@ class SkillRecord:
     symlink_target: str = ""
     status: str = "ok"
     enabled: bool = True
+    scopes: list[str] = field(default_factory=list)
 
 
 def _strip_quotes(val: str) -> str:
@@ -231,6 +234,14 @@ def load_skill_from_dir(
     source_url = str(manifest_entry.get("source_url") or link_target or "")
     commit = str(manifest_entry.get("commit") or "")
 
+    explicit_scopes = manifest_entry.get("scopes")
+    scopes = infer_skill_scopes(
+        name=skill_name,
+        category=category,
+        tags=tags,
+        description=description,
+        explicit_scopes=explicit_scopes if isinstance(explicit_scopes, list) else None,
+    )
     return SkillRecord(
         name=skill_name,
         description=description,
@@ -250,6 +261,7 @@ def load_skill_from_dir(
         symlink_target=link_target,
         status=status,
         enabled=bool(manifest_entry.get("enabled", True)),
+        scopes=scopes,
     )
 
 

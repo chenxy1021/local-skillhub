@@ -814,6 +814,94 @@ class SkillHubTestCase(unittest.TestCase):
         self.assertTrue(broken.is_symlink())
         self.assertTrue(any("stale-link" in cmd for cmd in rep["manual_actions_required"]))
 
+    def test_project_context_applicability_and_bilingual_bridge(self) -> None:
+        from skillhub.context import detect_project_context
+
+        # Create realistic skills with different platform/domain scopes
+        self._make_skill(
+            "systematic-debugging",
+            '---\nname: systematic-debugging\ndescription: "Use when encountering any bug, error, or test failure"\n---\n# Debug\nSystematic root-cause debugging.\n',
+        )
+        self._make_skill(
+            "test-driven-development",
+            '---\nname: test-driven-development\ndescription: "Write unit tests before implementation code"\n---\n# TDD\nUnit testing discipline.\n',
+        )
+        self._make_skill(
+            "taptap-development",
+            '---\nname: taptap-development\ndescription: "TapTap 游戏开发辅助：性能优化、排查报错、单元测试与提审构建"\n---\n# TapTap\nPlatform SDK.\n',
+        )
+        self._make_skill(
+            "vercel-react-best-practices",
+            '---\nname: vercel-react-best-practices\ndescription: "React and Next.js refactoring and UI performance patterns"\n---\n# React\nFrontend patterns.\n',
+        )
+        self._make_skill(
+            "godot-shader",
+            '---\nname: godot-shader\ndescription: "Godot 4 shader and rendering guide"\n---\n# Godot\nShaders.\n',
+        )
+        self._make_skill(
+            "tune-enemy-ai",
+            '---\nname: tune-enemy-ai\ncategory: game-development\ndescription: "Build, debug, and balance combat enemy AI for action games"\n---\n# Enemy AI\nCombat AI.\n',
+        )
+
+        # Create 3 distinct synthetic project directories
+        py_proj = Path(self._tmp.name) / "py-cli"
+        py_proj.mkdir()
+        (py_proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+
+        electron_proj = Path(self._tmp.name) / "electron-app"
+        electron_proj.mkdir()
+        (electron_proj / "package.json").write_text(
+            json.dumps({"dependencies": {"electron": "^30.0.0", "react": "^18.0.0"}}),
+            encoding="utf-8",
+        )
+
+        godot_proj = Path(self._tmp.name) / "godot-game"
+        godot_proj.mkdir()
+        (godot_proj / "project.godot").write_text("[application]\n", encoding="utf-8")
+
+        self.assertIn("python", detect_project_context(py_proj).scopes)
+        self.assertIn("electron", detect_project_context(electron_proj).scopes)
+        self.assertIn("web-frontend", detect_project_context(electron_proj).scopes)
+        self.assertIn("godot", detect_project_context(godot_proj).scopes)
+        self.assertIn("game", detect_project_context(godot_proj).scopes)
+
+        manifest = load_manifest(self.root)
+        records = scan_all_skills(self.root, manifest)
+        conn = open_db(self.root)
+        try:
+            rebuild_index(conn, records)
+
+            # 1. Inside Python project: bilingual bridge recalls English-only universal skills,
+            #    while out-of-scope taptap/react/godot skills are excluded!
+            dbg_hits = search_skills(conn, "排查报错", limit=5, cwd=py_proj)
+            self.assertEqual(dbg_hits[0]["name"], "systematic-debugging")
+            self.assertNotIn("taptap-development", [h["name"] for h in dbg_hits])
+
+            tdd_hits = search_skills(conn, "写单元测试", limit=5, cwd=py_proj)
+            self.assertEqual(tdd_hits[0]["name"], "test-driven-development")
+            self.assertNotIn("taptap-development", [h["name"] for h in tdd_hits])
+
+            ref_hits = search_skills(conn, "重构代码", limit=5, cwd=py_proj)
+            self.assertNotIn("vercel-react-best-practices", [h["name"] for h in ref_hits])
+
+            # 2. Explicit query override: mentioning TapTap activates taptap scope even inside Python project
+            tap_hits = search_skills(conn, "TapTap 提审", limit=5, cwd=py_proj)
+            self.assertIn("taptap-development", [h["name"] for h in tap_hits])
+
+            # 3. Inside Electron/React project: frontend React skill applies; Godot/TapTap excluded
+            fe_hits = search_skills(conn, "refactor UI", limit=5, cwd=electron_proj)
+            self.assertIn("vercel-react-best-practices", [h["name"] for h in fe_hits])
+            self.assertNotIn("godot-shader", [h["name"] for h in fe_hits])
+
+            # 4. Inside Godot game project: enemy AI + Godot shader apply; TapTap excluded
+            ai_hits = search_skills(conn, "敌人AI调优", limit=5, cwd=godot_proj)
+            self.assertEqual(ai_hits[0]["name"], "tune-enemy-ai")
+            sh_hits = search_skills(conn, "shader", limit=5, cwd=godot_proj)
+            self.assertEqual(sh_hits[0]["name"], "godot-shader")
+            self.assertNotIn("taptap-development", [h["name"] for h in ai_hits])
+        finally:
+            conn.close()
+
     def test_cli_smoke(self) -> None:
         proc = subprocess.run(
             ["python3", "-m", "skillhub", "--root", str(self.root), "scan"],

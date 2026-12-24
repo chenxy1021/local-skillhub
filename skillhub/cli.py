@@ -116,6 +116,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 def _cmd_search(args: argparse.Namespace) -> int:
     root = resolve_skills_root(args.root)
+    effective_cwd = None if args.no_context else (args.cwd or str(Path.cwd()))
     conn = open_db(root)
     try:
         hits = search_skills(
@@ -124,6 +125,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
             agent=args.agent,
             limit=args.limit,
             include_disabled=args.include_disabled,
+            cwd=effective_cwd,
         )
     finally:
         conn.close()
@@ -541,6 +543,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--agent", default="unknown")
     sp.add_argument("--limit", type=int, default=5)
+    sp.add_argument("--cwd", help="指定项目目录以启用场景适用性匹配（默认当前目录）")
+    sp.add_argument("--no-context", action="store_true", help="禁用项目上下文场景过滤")
     sp.add_argument("--include-disabled", action="store_true", help="包含已禁用技能")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_search)

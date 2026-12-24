@@ -41,6 +41,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "query": {"type": "string", "description": "Task description or keywords (Chinese or English)."},
                 "agent": {"type": "string", "description": "Calling agent name (e.g., claude, codex, gemini, pi, opencode)."},
                 "limit": {"type": "integer", "description": "Max candidates to return (1-15, default 5).", "default": 5},
+                "cwd": {"type": "string", "description": "Current project working directory for context-aware skill applicability filtering (optional)."},
             },
             "required": ["query"],
         },
@@ -215,7 +216,8 @@ class SkillHubMCPServer:
             query = str(args.get("query") or "")
             agent = str(args.get("agent") or "unknown")
             limit = int(args.get("limit") or 5)
-            hits = search_skills(self.conn, query=query, agent=agent, limit=limit)
+            cwd = args.get("cwd")
+            hits = search_skills(self.conn, query=query, agent=agent, limit=limit, cwd=cwd)
             log_telemetry(
                 self.conn,
                 event_type="search",

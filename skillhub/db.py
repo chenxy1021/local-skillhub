@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from skillhub.config import get_db_path, get_state_dir
+from skillhub.context import infer_skill_scopes
 from skillhub.parser import SkillRecord
 
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -82,6 +83,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             symlink_target TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'ok',
             enabled INTEGER NOT NULL DEFAULT 1,
+            scopes_json TEXT DEFAULT '[]',
             updated_at REAL NOT NULL
         );
 
@@ -107,6 +109,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_events(ts);
         CREATE INDEX IF NOT EXISTS idx_telemetry_type_skill ON telemetry_events(event_type, skill_name);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_type_ts ON telemetry_events(event_type, ts);
 
         CREATE TABLE IF NOT EXISTS mcp_tools (
             server TEXT NOT NULL,
@@ -129,6 +132,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
     existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()}
     if "enabled" not in existing_cols:
         conn.execute("ALTER TABLE skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+    if "scopes_json" not in existing_cols:
+        conn.execute("ALTER TABLE skills ADD COLUMN scopes_json TEXT DEFAULT NULL")
     conn.commit()
 
 
@@ -275,8 +280,8 @@ def rebuild_index(conn: sqlite3.Connection, records: list[SkillRecord]) -> int:
                 INSERT INTO skills (
                     name, description, path, skill_md_path, version, tier, category,
                     tags_json, agents_json, source_type, source_url, commit_sha,
-                    content_hash, body_preview, is_symlink, symlink_target, status, enabled, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    content_hash, body_preview, is_symlink, symlink_target, status, enabled, scopes_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     r.name,
@@ -297,6 +302,7 @@ def rebuild_index(conn: sqlite3.Connection, records: list[SkillRecord]) -> int:
                     r.symlink_target,
                     r.status,
                     1 if r.enabled else 0,
+                    json.dumps(r.scopes, ensure_ascii=False),
                     now,
                 ),
             )
@@ -339,6 +345,74 @@ def list_indexed_skills(
                 continue
         result.append(item)
     return result
+
+
+def _agent_allows(agents_list: list[str], agent: str | None) -> bool:
+    if not agent or agent in ("all", "unknown"):
+        return True
+    allowed = [a.lower() for a in agents_list]
+    return "all" in allowed or agent.lower() in allowed
+
+
+def fetch_search_candidates(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    q_lower: str,
+    *,
+    agent: str | None = None,
+    include_disabled: bool = False,
+    limit: int = 80,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Fetch only FTS5 + name/description substring matched candidates in SQL."""
+    candidates_by_name: dict[str, dict[str, Any]] = {}
+    fts_scores: dict[str, float] = {}
+    enabled_clause = "" if include_disabled else "AND s.enabled = 1"
+
+    if match_expr:
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT s.*, bm25(skills_fts, 0.0, 6.0, 3.0, 2.0, 1.0) AS rank
+                FROM skills_fts
+                JOIN skills s ON s.name = skills_fts.name
+                WHERE skills_fts MATCH ? {enabled_clause}
+                ORDER BY rank ASC
+                LIMIT ?
+                """,
+                (match_expr, limit),
+            ).fetchall()
+            if rows:
+                raw_vals = [max(0.0, -float(r["rank"])) for r in rows]
+                max_val = max(raw_vals) if raw_vals else 1.0
+                denom = max_val if max_val > 0 else 1.0
+                for r, val in zip(rows, raw_vals):
+                    item = _row_to_dict(r)
+                    if not _agent_allows(item["agents"], agent):
+                        continue
+                    candidates_by_name[item["name"]] = item
+                    fts_scores[item["name"]] = val / denom
+        except sqlite3.OperationalError:
+            pass
+
+    if q_lower and len(q_lower) >= 2:
+        like_pat = f"%{q_lower}%"
+        name_rows = conn.execute(
+            f"""
+            SELECT * FROM skills s
+            WHERE lower(s.name) LIKE ? {enabled_clause}
+            LIMIT 20
+            """,
+            (like_pat,),
+        ).fetchall()
+        for r in name_rows:
+            name = r["name"]
+            if name in candidates_by_name:
+                continue
+            item = _row_to_dict(r)
+            if _agent_allows(item["agents"], agent):
+                candidates_by_name[name] = item
+
+    return list(candidates_by_name.values()), fts_scores
 
 
 def get_telemetry_weights(conn: sqlite3.Connection, days: int = 90) -> dict[str, tuple[int, int]]:
@@ -547,4 +621,13 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "symlink_target": row["symlink_target"],
         "status": row["status"],
         "enabled": bool(row["enabled"]),
+        "scopes": (
+            json.loads(row["scopes_json"])
+            if row["scopes_json"] is not None
+            else infer_skill_scopes(
+                name=row["name"],
+                category=row["category"],
+                description=row["description"],
+            )
+        ),
     }
