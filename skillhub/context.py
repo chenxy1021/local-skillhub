@@ -76,7 +76,7 @@ _QUERY_SCOPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("audio", ("音频", "配音", "响度", "audio", "tts", "voice")),
     ("3d", ("3d", "blender", "shader", "threejs", "three.js", "模型", "渲染", "材质", "打光")),
     ("game", ("游戏", "关卡", "敌人", "boss", "战斗", "玩法", "背包", "技能树", "npc", "game", "combat", "enemy", "playtest")),
-    ("web-frontend", ("界面", "布局", "前端", "网页", "页面", "样式", "组件", "海报", "落地页", "ui", "ux", "css", "html", "frontend", "react", "tailwind", "design", "polish", "layout")),
+    ("web-frontend", ("界面", "布局", "前端", "网页", "网站", "页面", "样式", "组件", "海报", "落地页", "ui", "ux", "css", "html", "frontend", "react", "tailwind", "design", "polish", "layout")),
     ("writing", ("文章", "写作", "文案", "公文", "润色", "去ai味", "新闻稿", "公众号", "小红书", "writing", "article", "copywriting")),
     ("macos", ("macos", "xcode", "swift", "dmg")),
 )
